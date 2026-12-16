@@ -1,0 +1,140 @@
+"""Bugs found in the week-1 review. Each test reproduces one, then guards the fix."""
+
+import asyncio
+import json
+from collections.abc import Sequence
+
+import psycopg
+import pytest
+from psycopg_pool import AsyncConnectionPool
+
+from bench import runner
+from bench.datasets import locomo
+from bench.setups import NoMemory
+from remfold.core.embed_queue import EmbeddingWorker
+from remfold.core.episodes import EpisodeStore, Role
+from remfold.core.fakes import FakeChat, FakeEmbedder
+from remfold.core.llm import EmbedKind, LLMError
+from remfold.core.search import Searcher
+from tests.conftest import TEST_EMBEDDING_DIM as DIM
+from tests.test_bench import FIXTURE
+
+
+async def test_whitespace_only_step_does_not_jam_the_queue(pool: AsyncConnectionPool) -> None:
+    store = EpisodeStore(pool)
+    ep = await store.open_episode("u1")
+    await store.append_step(ep.id, Role.TOOL_RESULT, "\n\t\n")  # btrim keeps tabs/newlines
+    await store.append_step(ep.id, Role.USER, "real text after it")
+    worker = EmbeddingWorker(pool, FakeEmbedder(DIM))
+    async with asyncio.timeout(5):
+        assert await worker.drain() == 1
+    assert await worker.pending() == 0
+
+
+async def test_text_blank_after_truncation_does_not_jam_the_queue(
+    pool: AsyncConnectionPool,
+) -> None:
+    store = EpisodeStore(pool)
+    ep = await store.open_episode("u1")
+    await store.append_step(ep.id, Role.TOOL_RESULT, " " * 50 + "\n" * 50 + "tail text")
+    async with asyncio.timeout(5):
+        assert await EmbeddingWorker(pool, FakeEmbedder(DIM), max_chars=40).drain() == 1
+
+
+class PoisonEmbedder(FakeEmbedder):
+    """Fails on one particular text every time, as a provider might on bad input."""
+
+    async def embed(
+        self, texts: Sequence[str], *, kind: EmbedKind = "document"
+    ) -> list[list[float]]:
+        if any("POISON" in t for t in texts):
+            raise LLMError("provider rejected input")
+        return await super().embed(texts, kind=kind)
+
+
+async def test_one_unembeddable_row_does_not_block_the_rest(pool: AsyncConnectionPool) -> None:
+    store = EpisodeStore(pool)
+    ep = await store.open_episode("u1")
+    await store.append_step(ep.id, Role.USER, "POISON")
+    for i in range(5):
+        await store.append_step(ep.id, Role.USER, f"fine {i}")
+    worker = EmbeddingWorker(pool, PoisonEmbedder(DIM), min_backoff=0.01)
+    async with worker:
+        async with asyncio.timeout(5):
+            await worker.wait_idle()
+    assert await worker.pending() == 1  # only the poison row is left
+
+
+async def test_search_with_large_k_does_not_error(pool: AsyncConnectionPool) -> None:
+    store = EpisodeStore(pool)
+    ep = await store.open_episode("u1")
+    await store.append_step(ep.id, Role.USER, "hello world")
+    await EmbeddingWorker(pool, FakeEmbedder(DIM)).drain()
+    hits = await Searcher(pool, FakeEmbedder(DIM)).search_steps("u1", "hello", k=5000)
+    assert len(hits) == 1
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["it's", "a & b | c", "!!!", "O'Brien", "C++", "<->", "'", "\\", "foo:*", "(a", "gpt-4o-mini"],
+)
+async def test_odd_queries_do_not_crash_search(pool: AsyncConnectionPool, query: str) -> None:
+    await Searcher(pool, FakeEmbedder(DIM)).search_steps("u1", query)
+
+
+def test_truncate_cannot_bypass_append_only(migrated_url: str) -> None:
+    with psycopg.connect(migrated_url, autocommit=True) as conn:
+        for table in ("steps", "episodes", "file_versions"):
+            with pytest.raises(psycopg.errors.RaiseException, match="append-only"):
+                conn.execute(f"TRUNCATE {table} CASCADE")
+
+
+async def test_one_failed_llm_call_does_not_abort_a_benchmark_run() -> None:
+    convs = locomo.parse(json.loads(FIXTURE.read_text()))
+
+    def answer(messages: Sequence[dict]) -> str:
+        if "When did Ana adopt a cat?" in messages[-1]["content"]:
+            raise LLMError("ollama timed out")
+        return "Miso"
+
+    verdict = json.dumps({"reasoning": "ok", "verdict": "CORRECT"})
+    result = await runner.run(
+        "locomo",
+        convs,
+        NoMemory(),
+        answer_model=FakeChat([answer] * 3),
+        judge_model=FakeChat([verdict] * 2),
+        progress=False,
+    )
+    errors = [r for r in result.records if r.get("error")]
+    assert len(result.records) == 3 and len(errors) == 1
+    assert result.to_json()["summary"]["overall"]["errors"] == 1
+
+
+def test_bench_cli_rejects_zero_concurrency() -> None:
+    from bench.cli import build_parser
+
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["run", "locomo", "--concurrency", "0"])
+
+
+def test_init_reports_connection_failure_without_traceback(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from remfold.cli import main
+
+    url = "postgresql://nobody:x@127.0.0.1:1/none?connect_timeout=2"
+    assert main(["init", "--database-url", url]) == 1
+    assert "remfold init:" in capsys.readouterr().err
+
+
+def test_failed_first_migration_does_not_pin_the_embedding_dim(db_url: str) -> None:
+    from remfold.core.migrate import Migration, MigrationError, migrate
+
+    broken = [Migration(1, "0001_broken.sql", "SELECT 1/0;")]
+    with pytest.raises(psycopg.errors.DivisionByZero):
+        migrate(db_url, 768, broken)
+    try:
+        migrate(db_url, 1024)  # nothing was built, so a different size must be allowed
+    except MigrationError as exc:
+        pytest.fail(f"refused after a failed first run: {exc}")

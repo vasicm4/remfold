@@ -1,0 +1,156 @@
+import json
+from collections.abc import Sequence
+from pathlib import Path
+
+import pytest
+
+from bench import runner
+from bench.cli import build_parser
+from bench.datasets import locomo
+from bench.metrics import normalize_answer, token_f1
+from bench.prompts import load_prompt
+from bench.setups import NoMemory
+from remfold.core.fakes import FakeChat
+from remfold.core.llm import Message
+
+FIXTURE = Path(__file__).parent / "fixtures" / "locomo_tiny.json"
+
+
+def tiny() -> list:
+    return locomo.parse(json.loads(FIXTURE.read_text()))
+
+
+# ---------------------------------------------------------------- loader
+
+
+def test_parse_orders_sessions_and_keeps_dates_and_photos() -> None:
+    [conv] = tiny()
+    assert conv.id == "conv-x" and conv.speakers == ("Ana", "Ben")
+    assert [s.index for s in conv.sessions] == [1, 2]
+    assert conv.sessions[0].date_time == "1:00 pm on 8 May, 2023"
+    assert conv.sessions[0].turns[1].text == "Look at this. [shares a photo: a photo of a red bike]"
+
+
+def test_parse_drops_adversarial_and_stringifies_answers() -> None:
+    [conv] = tiny()
+    assert [q.category for q in conv.questions] == ["single_hop", "temporal", "multi_hop"]
+    assert conv.questions[2].answer == "1"
+    assert conv.questions[0].id == "conv-x-q0" and conv.questions[0].evidence == ("D2:1",)
+    [only_temporal] = locomo.parse(json.loads(FIXTURE.read_text()), ("temporal",))
+    assert [q.question for q in only_temporal.questions] == ["When did Ana adopt a cat?"]
+
+
+def test_download_rejects_a_tampered_file(tmp_path: Path) -> None:
+    (tmp_path / locomo.FILENAME).write_text("[]")
+    with pytest.raises(locomo.ChecksumError):
+        locomo.download(tmp_path)
+
+
+# ---------------------------------------------------------------- metrics and prompts
+
+
+def test_token_f1() -> None:
+    assert normalize_answer("The Cat, Miso!") == "cat miso"
+    assert token_f1("Miso", "miso") == 1.0
+    assert token_f1("a cat called Miso", "Miso") == pytest.approx(0.5)
+    assert token_f1("Tofu", "Miso") == 0.0
+    assert token_f1("", "") == 1.0
+
+
+def test_prompts_render_and_have_stable_hashes() -> None:
+    p = load_prompt("judge_v1")
+    text = p.render(question="Q?", gold="G", answer="A {with braces}")
+    assert "Gold answer: G" in text and "A {with braces}" in text
+    assert len(p.sha) == 12 and p.sha == load_prompt("judge_v1").sha
+    with pytest.raises(KeyError):
+        p.render(question="Q?")
+
+
+# ---------------------------------------------------------------- subset
+
+
+def test_subset_is_deterministic_and_order_preserving() -> None:
+    convs = tiny()
+    a = runner.Subset(conversations=1, questions_per_conversation=2, seed=7).apply(convs)
+    b = runner.Subset(conversations=1, questions_per_conversation=2, seed=7).apply(convs)
+    assert [q.id for q in a[0].questions] == [q.id for q in b[0].questions]
+    ids = [q.id for q in a[0].questions]
+    assert len(ids) == 2 and ids == sorted(ids)
+    assert len(runner.Subset().apply(convs)[0].questions) == 3
+    assert len(runner.Subset(questions_per_conversation=99).apply(convs)[0].questions) == 3
+
+
+# ---------------------------------------------------------------- runner
+
+
+def scripted_models() -> tuple[FakeChat, FakeChat]:
+    answers = {
+        "What is the name of Ana's cat?": "Miso",
+        "When did Ana adopt a cat?": "I don't know",
+        "How many bikes does Ben own?": "one",
+    }
+
+    def answer(messages: Sequence[Message]) -> str:
+        question = messages[-1]["content"].split("Question: ")[-1].split("\n")[0]
+        return answers[question]
+
+    def verdict(messages: Sequence[Message]) -> str:
+        content = messages[-1]["content"]
+        ok = "Answer to grade: Miso" in content or "Answer to grade: one" in content
+        return json.dumps({"reasoning": "compared", "verdict": "CORRECT" if ok else "WRONG"})
+
+    return FakeChat([answer] * 3), FakeChat([verdict] * 3)
+
+
+async def test_run_scores_and_records_every_question(tmp_path: Path) -> None:
+    answer_model, judge_model = scripted_models()
+    result = await runner.run(
+        "locomo",
+        tiny(),
+        NoMemory(),
+        answer_model=answer_model,
+        judge_model=judge_model,
+        progress=False,
+    )
+    data = result.to_json()
+    overall = data["summary"]["overall"]
+    assert overall["n"] == 3 and overall["accuracy"] == pytest.approx(2 / 3, abs=1e-4)
+    assert data["summary"]["by_category"]["temporal"]["accuracy"] == 0.0
+    first = data["questions"][0]
+    assert first["answer"] == "Miso" and first["correct"] and first["f1"] == 1.0
+    assert first["context"] == "(no memories)" and first["answer_tokens_in"] > 0
+    assert data["config"]["prompts"].keys() == {"answer_v1", "judge_v1"}
+    # The answer prompt names the speakers and carries the memory and question.
+    prompt = answer_model.calls[0][0]["content"]
+    assert "between Ana and Ben" in prompt and "(no memories)" in prompt
+    assert "Question: What is the name of Ana's cat?" in prompt
+
+    path = runner.write_results(result, tmp_path)
+    assert json.loads(path.read_text())["summary"]["overall"]["n"] == 3
+    assert "overall" in runner.format_summary(result) and "66.7%" in runner.format_summary(result)
+
+
+async def test_concurrent_run_keeps_question_order() -> None:
+    answer_model, judge_model = scripted_models()
+    result = await runner.run(
+        "locomo",
+        tiny(),
+        NoMemory(),
+        answer_model=answer_model,
+        judge_model=judge_model,
+        concurrency=3,
+        progress=False,
+    )
+    assert [r["id"] for r in result.records] == ["conv-x-q0", "conv-x-q1", "conv-x-q2"]
+
+
+def test_cli_parses_a_subset_run() -> None:
+    args = build_parser().parse_args(
+        ["run", "locomo", "--setup", "none", "--conversations", "1", "--questions", "20"]
+    )
+    assert (args.benchmark, args.setup, args.conversations, args.questions) == (
+        "locomo",
+        "none",
+        1,
+        20,
+    )

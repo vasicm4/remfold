@@ -1,0 +1,321 @@
+"""LLM and embedding access through LiteLLM.
+
+Everything else in Remfold talks to the `ChatModel` and `Embedder` protocols,
+so tests can swap in the fakes from `remfold.core.fakes` and experiments can
+swap models through settings alone. The defaults are local Ollama models.
+"""
+
+import os
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol
+
+from pydantic import BaseModel, ValidationError
+
+from remfold.config import Settings, get_settings
+from remfold.core.cache import DiskCache, cache_key
+
+# Stop LiteLLM fetching its model price list from the internet on import.
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
+EmbedKind = Literal["document", "query"]
+Message = dict[str, Any]
+
+# Retrieval models trained with task prefixes: (document prefix, query prefix).
+EMBED_PREFIXES: dict[str, tuple[str, str]] = {
+    "nomic-embed-text": ("search_document: ", "search_query: "),
+}
+
+
+class LLMError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Usage:
+    tokens_in: int = 0
+    tokens_out: int = 0
+
+    def __add__(self, other: "Usage") -> "Usage":
+        return Usage(self.tokens_in + other.tokens_in, self.tokens_out + other.tokens_out)
+
+
+@dataclass(frozen=True)
+class ChatResult:
+    text: str
+    usage: Usage
+    model: str
+    cached: bool = False
+
+
+@dataclass(frozen=True)
+class StructuredResult[T: BaseModel]:
+    value: T
+    usage: Usage
+    model: str
+    cached: bool = False
+
+
+class Embedder(Protocol):
+    model: str
+    dim: int
+
+    async def embed(
+        self, texts: Sequence[str], *, kind: EmbedKind = "document"
+    ) -> list[list[float]]: ...
+
+
+class ChatModel(Protocol):
+    model: str
+
+    async def chat(
+        self,
+        messages: Sequence[Message],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+    ) -> ChatResult: ...
+
+    async def structured[T: BaseModel](
+        self,
+        messages: Sequence[Message],
+        schema: type[T],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+        retries: int = 1,
+    ) -> StructuredResult[T]: ...
+
+
+# ---------------------------------------------------------------- embeddings
+
+
+def _prefixes(model: str) -> tuple[str, str]:
+    name = model.split("/", 1)[-1].split(":", 1)[0]
+    return EMBED_PREFIXES.get(name, ("", ""))
+
+
+def _vector(item: Any) -> list[float]:
+    return list(item["embedding"] if isinstance(item, dict) else item.embedding)
+
+
+class LiteLLMEmbedder:
+    def __init__(
+        self,
+        model: str,
+        dim: int,
+        *,
+        api_base: str | None = None,
+        cache: DiskCache | None = None,
+        batch_size: int = 64,
+        timeout: float = 60,
+    ) -> None:
+        self.model = model
+        self.dim = dim
+        self.api_base = api_base
+        self.cache = cache
+        self.batch_size = batch_size
+        self.timeout = timeout
+        self._doc_prefix, self._query_prefix = _prefixes(model)
+
+    async def embed(
+        self, texts: Sequence[str], *, kind: EmbedKind = "document"
+    ) -> list[list[float]]:
+        if any(not t.strip() for t in texts):
+            raise ValueError("cannot embed empty text")
+        prefix = self._query_prefix if kind == "query" else self._doc_prefix
+        inputs = [prefix + t for t in texts]
+        keys = [cache_key(["embed", self.model, s]) for s in inputs]
+        out: list[list[float] | None] = [self.cache.get(k) if self.cache else None for k in keys]
+
+        missing = [i for i, v in enumerate(out) if v is None]
+        for start in range(0, len(missing), self.batch_size):
+            batch = missing[start : start + self.batch_size]
+            vectors = await self._call([inputs[i] for i in batch])
+            for i, vec in zip(batch, vectors, strict=True):
+                out[i] = vec
+                if self.cache:
+                    self.cache.set(keys[i], vec)
+        return [v for v in out if v is not None]
+
+    async def _call(self, inputs: list[str]) -> list[list[float]]:
+        import litellm
+
+        kwargs: dict[str, Any] = {"timeout": self.timeout}
+        if self.api_base:
+            kwargs["api_base"] = self.api_base
+        try:
+            resp = await litellm.aembedding(model=self.model, input=inputs, **kwargs)
+        except Exception as exc:
+            raise LLMError(f"embedding call to {self.model} failed: {exc}") from exc
+        vectors = [_vector(item) for item in resp.data]
+        if len(vectors) != len(inputs):
+            raise LLMError(f"{self.model} returned {len(vectors)} vectors for {len(inputs)} texts")
+        for vec in vectors:
+            if len(vec) != self.dim:
+                raise LLMError(
+                    f"{self.model} returns {len(vec)}-dimension vectors but embedding_dim is "
+                    f"{self.dim}; set REMFOLD_EMBEDDING_DIM={len(vec)} on a new database"
+                )
+        return vectors
+
+
+# ---------------------------------------------------------------- chat
+
+_FENCE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL)
+
+
+def _strip_fence(text: str) -> str:
+    match = _FENCE.match(text)
+    return match.group(1) if match else text.strip()
+
+
+class LiteLLMChat:
+    def __init__(
+        self,
+        model: str,
+        *,
+        api_base: str | None = None,
+        cache: DiskCache | None = None,
+        ollama_think: bool = False,
+        timeout: float = 600,
+    ) -> None:
+        self.model = model
+        self.api_base = api_base
+        self.cache = cache
+        self.ollama_think = ollama_think
+        self.timeout = timeout
+
+    def _provider_kwargs(self) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {"timeout": self.timeout}
+        if self.api_base:
+            kwargs["api_base"] = self.api_base
+        if self.model.startswith("ollama"):
+            kwargs["think"] = self.ollama_think
+        return kwargs
+
+    async def _complete(
+        self,
+        messages: Sequence[Message],
+        temperature: float,
+        max_tokens: int | None,
+        response_format: type[BaseModel] | None = None,
+    ) -> tuple[str, Usage]:
+        import litellm
+
+        kwargs = self._provider_kwargs()
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+        if response_format is not None:
+            kwargs["response_format"] = response_format
+        try:
+            resp = await litellm.acompletion(
+                model=self.model, messages=list(messages), temperature=temperature, **kwargs
+            )
+        except Exception as exc:
+            raise LLMError(f"chat call to {self.model} failed: {exc}") from exc
+        text = resp.choices[0].message.content or ""
+        usage = getattr(resp, "usage", None)
+        return text, Usage(
+            getattr(usage, "prompt_tokens", 0) or 0, getattr(usage, "completion_tokens", 0) or 0
+        )
+
+    def _key(self, kind: str, messages: Sequence[Message], **params: Any) -> str | None:
+        if self.cache is None or params.get("temperature") != 0:
+            return None
+        return cache_key([kind, self.model, list(messages), self._provider_kwargs(), params])
+
+    async def chat(
+        self,
+        messages: Sequence[Message],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+    ) -> ChatResult:
+        key = self._key("chat", messages, temperature=temperature, max_tokens=max_tokens)
+        if key and (hit := self.cache.get(key)) is not None:  # type: ignore[union-attr]
+            return ChatResult(hit["text"], Usage(*hit["usage"]), self.model, cached=True)
+        text, usage = await self._complete(messages, temperature, max_tokens)
+        if key:
+            self.cache.set(key, {"text": text, "usage": [usage.tokens_in, usage.tokens_out]})  # type: ignore[union-attr]
+        return ChatResult(text, usage, self.model)
+
+    async def structured[T: BaseModel](
+        self,
+        messages: Sequence[Message],
+        schema: type[T],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+        retries: int = 1,
+    ) -> StructuredResult[T]:
+        """Ask for JSON matching `schema`. Invalid output gets `retries` repair attempts."""
+        schema_id = [schema.__module__, schema.__qualname__, schema.model_json_schema()]
+        key = self._key(
+            "structured", messages, temperature=temperature, max_tokens=max_tokens, schema=schema_id
+        )
+        if key and (hit := self.cache.get(key)) is not None:  # type: ignore[union-attr]
+            value = schema.model_validate_json(hit["json"])
+            return StructuredResult(value, Usage(*hit["usage"]), self.model, cached=True)
+
+        convo = list(messages)
+        total = Usage()
+        for attempt in range(retries + 1):
+            text, usage = await self._complete(convo, temperature, max_tokens, schema)
+            total += usage
+            raw = _strip_fence(text)
+            try:
+                value = schema.model_validate_json(raw)
+            except ValidationError as exc:
+                if attempt == retries:
+                    raise LLMError(
+                        f"{self.model} did not return valid {schema.__name__} "
+                        f"after {retries + 1} attempts: {exc}"
+                    ) from exc
+                convo += [
+                    {"role": "assistant", "content": text},
+                    {
+                        "role": "user",
+                        "content": f"That JSON does not match the schema:\n{exc}\n"
+                        "Reply with corrected JSON only.",
+                    },
+                ]
+                continue
+            if key:
+                self.cache.set(  # type: ignore[union-attr]
+                    key, {"json": raw, "usage": [total.tokens_in, total.tokens_out]}
+                )
+            return StructuredResult(value, total, self.model)
+        raise AssertionError("unreachable")
+
+
+# ---------------------------------------------------------------- factories
+
+
+def _cache(settings: Settings) -> DiskCache | None:
+    return DiskCache(settings.cache_dir) if settings.cache_dir else None
+
+
+def get_embedder(settings: Settings | None = None) -> LiteLLMEmbedder:
+    s = settings or get_settings()
+    return LiteLLMEmbedder(
+        s.embedding_model,
+        s.embedding_dim,
+        api_base=s.llm_api_base,
+        cache=_cache(s),
+        timeout=s.embedding_timeout,
+    )
+
+
+def get_chat_model(
+    settings: Settings | None = None, *, role: Literal["agent", "dream"] = "agent"
+) -> LiteLLMChat:
+    s = settings or get_settings()
+    return LiteLLMChat(
+        s.dream_model if role == "dream" else s.llm_model,
+        api_base=s.llm_api_base,
+        cache=_cache(s),
+        ollama_think=s.ollama_think,
+        timeout=s.llm_timeout,
+    )

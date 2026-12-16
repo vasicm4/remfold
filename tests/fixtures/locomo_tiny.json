@@ -1,0 +1,25 @@
+[
+  {
+    "sample_id": "conv-x",
+    "conversation": {
+      "speaker_a": "Ana",
+      "speaker_b": "Ben",
+      "session_2_date_time": "10:00 am on 9 May, 2023",
+      "session_2": [
+        {"speaker": "Ana", "dia_id": "D2:1", "text": "I adopted a cat named Miso."}
+      ],
+      "session_1_date_time": "1:00 pm on 8 May, 2023",
+      "session_1": [
+        {"speaker": "Ana", "dia_id": "D1:1", "text": "Hi Ben!"},
+        {"speaker": "Ben", "dia_id": "D1:2", "text": "Look at this.", "img_url": ["https://example.invalid/a.jpg"], "blip_caption": "a photo of a red bike"}
+      ]
+    },
+    "qa": [
+      {"question": "What is the name of Ana's cat?", "answer": "Miso", "evidence": ["D2:1"], "category": 4},
+      {"question": "When did Ana adopt a cat?", "answer": "9 May 2023", "evidence": ["D2:1"], "category": 2},
+      {"question": "How many bikes does Ben own?", "answer": 1, "evidence": ["D1:2"], "category": 1},
+      {"question": "What did Ben's dog eat?", "evidence": ["D1:2"], "category": 5, "adversarial_answer": "cake"}
+    ],
+    "event_summary": {}, "observation": {}, "session_summary": {}
+  }
+]

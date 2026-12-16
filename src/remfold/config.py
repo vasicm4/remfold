@@ -1,0 +1,75 @@
+"""Runtime settings, read from REMFOLD_* environment variables or a .env file.
+
+Defaults run everything locally through Ollama. Any LiteLLM model name works
+instead, for example `openai/gpt-4o-mini` with `embedding_dim=1536`.
+"""
+
+import os
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def default_cache_dir() -> Path:
+    """The per-user cache folder ($XDG_CACHE_HOME/remfold, else ~/.cache/remfold).
+
+    Absolute on purpose: an MCP server is started from whatever folder the
+    client is in, and must not leave a cache in each of them.
+    """
+    base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    return Path(base) / "remfold"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="REMFOLD_", env_file=".env", extra="ignore")
+
+    database_url: str = "postgresql://remfold:remfold@localhost:5432/remfold"
+    """Postgres connection string (libpq URL). The database needs the pgvector extension."""
+
+    llm_model: str = "ollama_chat/gemma4"
+    """LiteLLM model name used by agents and the benchmark judge."""
+
+    dream_model: str = "ollama_chat/gemma4"
+    """LiteLLM model name used by the dreaming worker."""
+
+    embedding_model: str = "ollama/nomic-embed-text"
+    """LiteLLM embedding model name."""
+
+    embedding_dim: int = Field(default=768, gt=0, le=2000)
+    """Embedding vector size. Must match embedding_model; the migrations use it.
+    At most 2000, the largest size pgvector can index with HNSW."""
+
+    llm_api_base: str | None = None
+    """Base URL for the LLM and embedding provider. None uses LiteLLM's default
+    (http://localhost:11434 for Ollama)."""
+
+    ollama_think: bool = False
+    """Let Ollama thinking models (such as gemma4) reason before answering.
+    Off by default: with it on, structured calls are several times slower."""
+
+    cache_dir: Path | None = Field(default_factory=default_cache_dir)
+    """Where LLM and embedding responses are cached on disk. Set it empty
+    (REMFOLD_CACHE_DIR=) to turn caching off. Embeddings are always cached;
+    chat calls only at temperature 0."""
+
+    llm_timeout: float = Field(default=600.0, gt=0)
+    """Seconds before a chat call is abandoned."""
+
+    embedding_timeout: float = Field(default=60.0, gt=0)
+    """Seconds before an embedding call is abandoned. Kept short because the
+    embedding worker holds row locks while it waits."""
+
+    dream_interval_hours: float = Field(default=6.0, gt=0)
+    """How often the scheduled worker dreams."""
+
+    @field_validator("cache_dir", mode="before")
+    @classmethod
+    def _empty_means_off(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

@@ -1,0 +1,215 @@
+"""Episodic memory: one episode per session, one append-only step per message,
+tool call or result.
+
+Appending never waits on embeddings. A step is stored with no embedding, and
+`EmbeddingWorker` fills it in later. The table itself is the queue, so steps
+logged just before a crash are embedded on the next start.
+"""
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import StrEnum
+from typing import Any
+from uuid import UUID
+
+from psycopg.rows import class_row
+from psycopg.types.json import Jsonb
+from psycopg_pool import AsyncConnectionPool
+
+
+class Role(StrEnum):
+    SYSTEM = "system"
+    USER = "user"
+    ASSISTANT = "assistant"
+    TOOL_CALL = "tool_call"
+    TOOL_RESULT = "tool_result"
+
+
+@dataclass(frozen=True)
+class Episode:
+    id: UUID
+    namespace: str
+    started_at: datetime
+    ended_at: datetime | None
+    dreamed_at: datetime | None
+    summary: str | None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def is_open(self) -> bool:
+        return self.ended_at is None
+
+
+@dataclass(frozen=True)
+class Step:
+    id: int
+    episode_id: UUID
+    namespace: str
+    seq: int
+    role: Role
+    content: str
+    metadata: dict[str, Any]
+    created_at: datetime
+
+    def __post_init__(self) -> None:
+        # Rows from the database carry role as text.
+        object.__setattr__(self, "role", Role(self.role))
+
+
+@dataclass(frozen=True)
+class Transcript:
+    """A whole session: what `fetch_memory` returns for a session ID."""
+
+    episode: Episode
+    steps: list[Step]
+
+    def render(self, max_step_chars: int | None = None) -> str:
+        """Plain text for an agent's context: a header, then one line per step."""
+        ep = self.episode
+        ended = ep.ended_at.isoformat(timespec="seconds") if ep.ended_at else "still open"
+        lines = [
+            f"Session {ep.id}",
+            f"Started {ep.started_at.isoformat(timespec='seconds')}; ended {ended}",
+        ]
+        if ep.summary:
+            lines.append(f"Summary: {ep.summary}")
+        lines.append("")
+        for step in self.steps:
+            text = step.content
+            if max_step_chars is not None and len(text) > max_step_chars:
+                text = (
+                    text[:max_step_chars]
+                    + f" [... {len(step.content) - max_step_chars} more characters]"
+                )
+            lines.append(f"[{step.seq}] {step.role.value}: {text}")
+        return "\n".join(lines)
+
+
+class EpisodeNotFound(LookupError):
+    pass
+
+
+class EpisodeClosed(RuntimeError):
+    pass
+
+
+_EPISODE_COLS = "id, namespace, started_at, ended_at, dreamed_at, summary, metadata"
+_STEP_COLS = "id, episode_id, namespace, seq, role, content, metadata, created_at"
+
+
+def _check_namespace(namespace: str) -> None:
+    if not namespace or not namespace.strip():
+        raise ValueError("namespace must be a non-empty string")
+
+
+class EpisodeStore:
+    """Reads and writes episodes and steps.
+
+    `on_append` is called after each step is stored; pass `EmbeddingWorker.notify`
+    so the worker wakes at once rather than at its next poll.
+    """
+
+    def __init__(
+        self, pool: AsyncConnectionPool, *, on_append: Callable[[], None] | None = None
+    ) -> None:
+        self.pool = pool
+        self.on_append = on_append
+
+    async def open_episode(self, namespace: str, metadata: dict[str, Any] | None = None) -> Episode:
+        _check_namespace(namespace)
+        async with self.pool.connection() as conn:
+            cur = conn.cursor(row_factory=class_row(Episode))
+            await cur.execute(
+                f"INSERT INTO episodes (namespace, metadata) VALUES (%s, %s) "
+                f"RETURNING {_EPISODE_COLS}",
+                (namespace, Jsonb(metadata or {})),
+            )
+            episode = await cur.fetchone()
+        assert episode is not None
+        return episode
+
+    async def append_step(
+        self,
+        episode_id: UUID,
+        role: Role | str,
+        content: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> Step:
+        """Store one step at the next `seq`. Safe to call concurrently on one episode."""
+        role = Role(role)
+        async with self.pool.connection() as conn, conn.transaction():
+            # Locking the episode row serialises appends, so seq has no gaps or clashes.
+            row = await (
+                await conn.execute(
+                    "SELECT namespace, ended_at FROM episodes WHERE id = %s FOR UPDATE",
+                    (episode_id,),
+                )
+            ).fetchone()
+            if row is None:
+                raise EpisodeNotFound(str(episode_id))
+            namespace, ended_at = row
+            if ended_at is not None:
+                raise EpisodeClosed(f"episode {episode_id} was closed at {ended_at}")
+            cur = conn.cursor(row_factory=class_row(Step))
+            await cur.execute(
+                f"""
+                INSERT INTO steps (episode_id, namespace, seq, role, content, metadata)
+                SELECT %(ep)s, %(ns)s, coalesce(max(seq) + 1, 0), %(role)s, %(content)s, %(meta)s
+                FROM steps WHERE episode_id = %(ep)s
+                RETURNING {_STEP_COLS}
+                """,
+                {
+                    "ep": episode_id,
+                    "ns": namespace,
+                    "role": role.value,
+                    "content": content,
+                    "meta": Jsonb(metadata or {}),
+                },
+            )
+            step = await cur.fetchone()
+        assert step is not None
+        if self.on_append:
+            self.on_append()
+        return step
+
+    async def close_episode(self, episode_id: UUID, summary: str | None = None) -> Episode:
+        """End the episode, which makes it ready for the next dream. Closing twice is a no-op."""
+        async with self.pool.connection() as conn:
+            cur = conn.cursor(row_factory=class_row(Episode))
+            await cur.execute(
+                f"""
+                UPDATE episodes SET ended_at = now(), summary = coalesce(%s, summary)
+                WHERE id = %s AND ended_at IS NULL
+                RETURNING {_EPISODE_COLS}
+                """,
+                (summary, episode_id),
+            )
+            episode = await cur.fetchone()
+        return episode or await self.get_episode(episode_id)
+
+    async def get_episode(self, episode_id: UUID) -> Episode:
+        async with self.pool.connection() as conn:
+            cur = conn.cursor(row_factory=class_row(Episode))
+            await cur.execute(f"SELECT {_EPISODE_COLS} FROM episodes WHERE id = %s", (episode_id,))
+            episode = await cur.fetchone()
+        if episode is None:
+            raise EpisodeNotFound(str(episode_id))
+        return episode
+
+    async def fetch_transcript(self, namespace: str, episode_id: UUID) -> Transcript:
+        """The full session, if it belongs to `namespace`. Another user's session
+        is reported as not found, so its existence does not leak."""
+        episode = await self.get_episode(episode_id)
+        if episode.namespace != namespace:
+            raise EpisodeNotFound(str(episode_id))
+        return Transcript(episode, await self.list_steps(episode_id))
+
+    async def list_steps(self, episode_id: UUID) -> list[Step]:
+        async with self.pool.connection() as conn:
+            cur = conn.cursor(row_factory=class_row(Step))
+            await cur.execute(
+                f"SELECT {_STEP_COLS} FROM steps WHERE episode_id = %s ORDER BY seq",
+                (episode_id,),
+            )
+            return await cur.fetchall()

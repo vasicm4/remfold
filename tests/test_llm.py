@@ -1,0 +1,215 @@
+import json
+import math
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import litellm
+import pytest
+from pydantic import BaseModel
+
+from remfold.config import Settings
+from remfold.core.cache import DiskCache, cache_key
+from remfold.core.fakes import FakeChat, FakeEmbedder
+from remfold.core.llm import LiteLLMChat, LiteLLMEmbedder, LLMError, get_chat_model, get_embedder
+
+
+def cosine(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    return dot / (math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b)))
+
+
+class Fact(BaseModel):
+    subject: str
+    preference: str
+
+
+# ---------------------------------------------------------------- cache
+
+
+def test_disk_cache_roundtrip_and_persistence(tmp_path: Path) -> None:
+    cache = DiskCache(tmp_path)
+    key = cache_key(["embed", "m", "hello"])
+    assert cache.get(key) is None
+    cache.set(key, [0.1, 0.2])
+    cache.close()
+    assert DiskCache(tmp_path).get(key) == [0.1, 0.2]
+    assert cache_key({"a": 1, "b": 2}) == cache_key({"b": 2, "a": 1})
+
+
+# ---------------------------------------------------------------- fakes
+
+
+async def test_fake_embedder_ranks_by_shared_words() -> None:
+    emb = FakeEmbedder(dim=64)
+    [a, b, c] = await emb.embed(["never write scripts in tmp", "scripts in tmp", "dinner plans"])
+    assert len(a) == 64 and math.isclose(sum(x * x for x in a), 1.0)
+    assert cosine(a, b) > cosine(a, c)
+    assert (await emb.embed(["never write scripts in tmp"]))[0] == a
+    with pytest.raises(ValueError):
+        await emb.embed(["  "])
+
+
+async def test_fake_chat_scripted_and_structured() -> None:
+    chat = FakeChat(["hi", "not json", '{"subject": "s", "preference": "p"}'])
+    assert (await chat.chat([{"role": "user", "content": "hello"}])).text == "hi"
+    result = await chat.structured([{"role": "user", "content": "x"}], Fact)
+    assert result.value == Fact(subject="s", preference="p")
+    with pytest.raises(LLMError, match="ran out"):
+        await chat.chat([])
+
+
+# ---------------------------------------------------------------- embedder
+
+
+class EmbedSpy:
+    def __init__(self, dim: int) -> None:
+        self.dim = dim
+        self.inputs: list[list[str]] = []
+
+    async def __call__(self, *, model: str, input: list[str], **kw: Any) -> Any:
+        self.inputs.append(input)
+        return SimpleNamespace(data=[{"embedding": [float(len(s))] * self.dim} for s in input])
+
+
+async def test_embedder_prefixes_batches_and_caches(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    spy = EmbedSpy(dim=4)
+    monkeypatch.setattr(litellm, "aembedding", spy)
+    emb = LiteLLMEmbedder("ollama/nomic-embed-text", 4, cache=DiskCache(tmp_path), batch_size=2)
+
+    vecs = await emb.embed(["a", "bb", "ccc"])
+    assert len(vecs) == 3
+    assert spy.inputs == [
+        ["search_document: a", "search_document: bb"],
+        ["search_document: ccc"],
+    ]
+    await emb.embed(["a", "bb", "ccc"])  # all cached
+    assert len(spy.inputs) == 2
+    await emb.embed(["a"], kind="query")  # different prefix, so a miss
+    assert spy.inputs[-1] == ["search_query: a"]
+
+
+async def test_embedder_without_known_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    spy = EmbedSpy(dim=4)
+    monkeypatch.setattr(litellm, "aembedding", spy)
+    await LiteLLMEmbedder("openai/text-embedding-3-small", 4).embed(["a"], kind="query")
+    assert spy.inputs == [["a"]]
+
+
+async def test_embedder_rejects_wrong_dimension(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "aembedding", EmbedSpy(dim=768))
+    with pytest.raises(LLMError, match="REMFOLD_EMBEDDING_DIM=768"):
+        await LiteLLMEmbedder("ollama/nomic-embed-text", 1536).embed(["a"])
+
+
+async def test_embedder_rejects_empty_text() -> None:
+    with pytest.raises(ValueError):
+        await LiteLLMEmbedder("ollama/nomic-embed-text", 4).embed(["ok", ""])
+
+
+# ---------------------------------------------------------------- chat
+
+
+class ChatSpy:
+    def __init__(self, replies: list[str]) -> None:
+        self.replies = replies
+        self.calls: list[dict[str, Any]] = []
+
+    async def __call__(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        content = self.replies.pop(0)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+        )
+
+
+MSGS = [{"role": "user", "content": "Extract the preference."}]
+
+
+async def test_chat_turns_thinking_off_for_ollama_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    spy = ChatSpy(["ok", "ok"])
+    monkeypatch.setattr(litellm, "acompletion", spy)
+    await LiteLLMChat("ollama_chat/gemma4").chat(MSGS)
+    await LiteLLMChat("openai/gpt-4o-mini").chat(MSGS)
+    assert spy.calls[0]["think"] is False
+    assert "think" not in spy.calls[1]
+
+
+async def test_chat_caches_only_at_temperature_zero(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    spy = ChatSpy(["one", "two", "three"])
+    monkeypatch.setattr(litellm, "acompletion", spy)
+    chat = LiteLLMChat("ollama_chat/gemma4", cache=DiskCache(tmp_path))
+
+    first = await chat.chat(MSGS)
+    again = await chat.chat(MSGS)
+    assert (first.text, first.cached) == ("one", False)
+    assert (again.text, again.cached, again.usage.tokens_in) == ("one", True, 10)
+    assert (await chat.chat(MSGS, temperature=0.7)).text == "two"
+    assert (await chat.chat(MSGS, temperature=0.7)).text == "three"
+
+
+async def test_structured_repairs_bad_json_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    good = json.dumps({"subject": "scripts", "preference": "not in /tmp"})
+    spy = ChatSpy(['{"subject": "scripts"}', f"```json\n{good}\n```"])
+    monkeypatch.setattr(litellm, "acompletion", spy)
+
+    result = await LiteLLMChat("ollama_chat/gemma4").structured(MSGS, Fact)
+    assert result.value.preference == "not in /tmp"
+    assert (result.usage.tokens_in, result.usage.tokens_out) == (20, 10)
+    assert spy.calls[0]["response_format"] is Fact
+    repair = spy.calls[1]["messages"]
+    assert repair[-1]["role"] == "user" and "does not match the schema" in repair[-1]["content"]
+
+
+async def test_structured_gives_up_after_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "acompletion", ChatSpy(["nope", "still nope"]))
+    with pytest.raises(LLMError, match="after 2 attempts"):
+        await LiteLLMChat("ollama_chat/gemma4").structured(MSGS, Fact)
+
+
+async def test_provider_errors_become_llm_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def boom(**kwargs: Any) -> Any:
+        raise ConnectionError("connection refused")
+
+    monkeypatch.setattr(litellm, "acompletion", boom)
+    with pytest.raises(LLMError, match="connection refused"):
+        await LiteLLMChat("ollama_chat/gemma4").chat(MSGS)
+
+
+def test_factories_follow_settings(tmp_path: Path) -> None:
+    s = Settings(_env_file=None, dream_model="ollama_chat/other", cache_dir=tmp_path)
+    assert get_chat_model(s).model == s.llm_model
+    assert get_chat_model(s, role="dream").model == "ollama_chat/other"
+    emb = get_embedder(s)
+    assert (emb.model, emb.dim, emb.cache is not None) == (s.embedding_model, 768, True)
+    assert get_embedder(Settings(_env_file=None, cache_dir=None)).cache is None
+
+
+# ---------------------------------------------------------------- live (Ollama)
+
+
+@pytest.mark.live
+async def test_live_embedding_finds_paraphrase(ollama: Settings) -> None:
+    emb = get_embedder(ollama)
+    docs = await emb.embed(
+        ["Never write scripts in the /tmp directory.", "The team dinner is on Friday."]
+    )
+    [query] = await emb.embed(["where am I allowed to put temporary script files?"], kind="query")
+    assert len(query) == ollama.embedding_dim
+    assert cosine(query, docs[0]) > cosine(query, docs[1])
+
+
+@pytest.mark.live
+async def test_live_structured_output(ollama: Settings) -> None:
+    chat = get_chat_model(ollama)
+    result = await chat.structured(
+        [{"role": "user", "content": "Extract the preference: 'Never write scripts in /tmp.'"}],
+        Fact,
+    )
+    assert "tmp" in result.value.preference.lower()
+    assert result.usage.tokens_out > 0

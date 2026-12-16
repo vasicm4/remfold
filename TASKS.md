@@ -1,0 +1,123 @@
+# Remfold tasks
+
+Task list built from `Open-source MemCurrent project plan.md`. Each task is about ½ to 1½ days. `←` lists the tasks it depends on.
+
+**Critical path:** T1 → T2 → T3 → T5 → T6 → T10 → T11 → T13/T14 → T16 (M2) → T17 → T18 → T19 → T20 → T21 → T24 → T27 → T28 → T30.
+T4 and T7 can run alongside T2 and T3. T25 and T26 can run alongside T24.
+
+## Week 1: Storage, episodic memory and search (M1)
+
+- [x] **T1 Scaffold:** uv, `pyproject.toml`, `src/remfold/` layout, Apache-2.0 LICENSE, ruff, pytest, GitHub Actions CI · ← – · ½d
+  - Done when `uv run pytest` and lint pass in CI
+- [x] **T2 Infra + config:** `docker-compose.yml` (pgvector/pg16), pydantic-settings `Settings` (DSN, LLM model, embedding model and dimension), testcontainers fixture · ← T1 · ½d
+  - Done when tests get a fresh Postgres with pgvector, locally and in CI
+- [x] **T3 Migrations + runner:** SQL for all 6 tables, HNSW index on embeddings, GIN on generated `tsvector`, `namespace` everywhere; ordered runner and `remfold init` · ← T2 · 1d
+  - Done when migrations apply cleanly and can be re-run safely
+  - Notes: the SQL lives in `src/remfold/migrations/` (not a top-level `migrations/`) so it ships in the wheel and `remfold init` works after `pip install`. `memory_files` uses soft delete (`deleted_at`) so history stays reachable. `file_versions` has `op` and `dream_run_id`, which `rollback --dream` needs. Embedding size is capped at 2000, pgvector's HNSW limit.
+- [x] **T4 LLM/embedding layer:** `core/llm.py` over LiteLLM (chat, structured output, embed); on-disk cache; deterministic fake embedder · ← T1 · ½d
+  - Done when unit tests pass with the fake and a live call works behind `@pytest.mark.live`
+  - Notes: defaults are local Ollama (`ollama_chat/gemma4`, `ollama/nomic-embed-text`, 768 dimensions). Thinking is off for Ollama models by default: with it on, gemma4 structured calls took 12.5s instead of 2.1s. nomic-embed-text gets its `search_document:`/`search_query:` prefixes automatically. Fakes are in `core/fakes.py`.
+- [x] **T5 Episodic store + step logger:** `core/episodes.py` (open, append, close); background asyncio embedding queue · ← T3, T4 · 1d
+  - Done when 100 appended steps return at once and all get embeddings soon after
+  - Notes: the tables are the queue (`core/embed_queue.py`), so steps logged before a crash are embedded on the next start, and several workers can run at once. The worker also embeds `memory_chunks`, which T8 needs. Blank steps are skipped and long ones are cut to 8,000 characters. Live: Ollama embedded 100 steps in 0.9s.
+- [x] **T6 Hybrid search (episodic) + fetch:** vector cosine and `ts_rank` merged with RRF; `fetch_memory(id)` returns the transcript · ← T5 · 1d
+  - Done when a planted step is found by paraphrase and by keyword
+  - Notes: `core/search.py`; `EpisodeStore.fetch_transcript` checks the namespace. Paths are now split into words when indexed and when searched (`remfold_search_text` in the schema), so `tmp` finds `/tmp`. Keyword search ORs the query's words, steps not yet embedded are found by keyword, and if the embedder is down the search uses keywords alone.
+  - Finding: `nomic-embed-text` ranks clear paraphrases first, but a vague one ("rule about throwaway code location") only 4th of 12. That comes from the model, not the search code. Revisit the embedding model before the benchmark (T27).
+- [x] **T7 Bench harness skeleton:** LoCoMo loader, runner interface, LLM judge, JSON results, no-memory baseline · ← T4 · 1–1½d
+  - Done when `python -m bench run locomo --setup none` gives accuracy and tokens on a subset
+  - Notes: `bench/` holds the loader (downloaded on first use and checksum-pinned, because the data is CC BY-NC), versioned prompts in `bench/prompts/`, a judge using structured output, token F1, and per-category summaries. 1,540 questions remain once the 446 adversarial ones are dropped.
+  - First floor (gemma4 as answerer and judge, conv-26, 20 questions): **0.0%** accuracy, 111 input tokens per question, 1.6s per answer. With no memory, gemma4 answers "no memories" instead of guessing, and the judge rightly marks that wrong. The sample had no open-domain questions.
+  - Cost on this CPU: about 6s per question including the judge, so the full LoCoMo set is roughly 2.5 hours per setup. Plan T24/T27 around subsets, or use a faster or hosted model for the full runs.
+
+**M1:** an agent's sessions are logged, and a test finds a past step through search. ✅ Met with T5 and T6, and with T7 every week-1 task is done.
+
+### Week-1 review (Dec 16): bugs found and fixed
+
+Each has a test in `tests/test_regressions.py` that failed before its fix.
+
+1. **Embedding queue jammed by whitespace:** a step of only tabs or newlines was claimed (Postgres `btrim` strips spaces only), then rejected as empty, and the same batch retried forever. Text that became blank after truncation did the same.
+2. **One bad row blocked the whole queue:** a row the model always rejects failed its batch every time. Batches now retry rows one by one, and rows that fail alone are set aside for 10 minutes. If every row fails, the model is treated as down.
+3. **Search crashed for k above 1000:** pgvector caps `hnsw.ef_search` at 1000. Candidates are now capped there.
+4. **`TRUNCATE` bypassed append-only:** row triggers don't fire on `TRUNCATE`. Added statement triggers on `episodes`, `steps` and `file_versions`.
+5. **A failed first migration pinned the embedding size:** the size is now recorded in the same transaction as the first migration that succeeds.
+6. **One failed LLM call aborted a whole benchmark run** and lost every result. Failed questions are now recorded with an `error`, counted, and left out of scoring.
+7. **`--concurrency 0` hung forever:** the bench flags must now be at least 1.
+8. **`remfold init` printed a traceback** when the database was unreachable. It now prints a one-line message.
+9. **Cache folder relative to the working directory:** an MCP server started elsewhere would leave `.cache/remfold` in other projects. The default is now `~/.cache/remfold`, and `REMFOLD_CACHE_DIR=` (empty) turns it off.
+
+Also: embedding and chat calls now have timeouts (60s and 600s), because the embedding worker holds row locks while it waits. `import remfold` works from an uninstalled source tree. A settings test no longer breaks when `REMFOLD_*` variables are set in the shell.
+
+Known and left for later:
+- Ctrl-C during a benchmark loses that run's JSON. The cache makes a rerun fast.
+- Rows set aside by the embedding worker are kept in memory only, so they're retried on restart.
+- The disk cache uses blocking SQLite calls from async code. They're fast, but fix this if it ever shows in latency.
+
+## Week 2: Derived memory, tools, MCP and SDK (M2)
+
+- [ ] **T8 Virtual file tree:** `core/files.py` CRUD; each write in one transaction bumps `version`, writes `file_versions` (`changed_by`, `reason`) and rebuilds `memory_chunks`; path validation · ← T3, T4 · 1d
+  - Done when version history and chunks are correct after a series of edits
+- [ ] **T9 `memory.md` index:** regenerated after every write (paths and one-line summaries) · ← T8 · ½d
+  - Done when the index reflects adds and deletes
+- [ ] **T10 Derived search:** hybrid search over `memory_chunks`; `scope` = episodic, derived or all · ← T6, T8 · ½d
+  - Done when a scoped search returns file lines with their paths
+- [ ] **T11 `tools.py`:** the five tools with Pydantic schemas, scoped by namespace · ← T9, T10 · ½d
+  - Done when every tool has a unit test
+- [ ] **T12 `plugins.py`:** session start (inject `memory.md`), step logger hook, session end · ← T5, T9 · ½d
+  - Done when the plugin lifecycle is tested
+- [ ] **T13 MCP server:** FastMCP over stdio and streamable HTTP; namespace from config or env; `memory.md` as an MCP resource or prompt; Claude Code `SessionStart` hook snippet · ← T11, T12 · 1d
+  - Done when tools are listed in Claude Code and an add then a search work
+- [ ] **T14 SDK client + LangGraph adapter + example** (`examples/langgraph_agent.py`) · ← T11, T12 · 1d
+  - Done when the example runs against docker-compose
+- [ ] **T15 OpenAI Agents SDK adapter + Claude Agent SDK adapter + examples** · ← T14 · 1d
+  - Done when both examples run
+- [ ] **T16 E2E "never write to /tmp":** through both the SDK and MCP · ← T13, T14 · ½d
+  - Done when it passes under the live marker
+
+**M2:** a usable library with episodic memory and tools, even if dreaming slips.
+
+## Week 3: Dreaming (M3)
+
+- [ ] **T17 Operation schemas + applier:** Pydantic Add, Update, Delete, Split and Merge; validator; one transaction; logs to `dream_runs` · ← T8 · 1d
+  - Done when a bad op is rejected with no partial write
+- [ ] **T18 Extract pass:** episodes not yet dreamed plus `memory.md` → findings; versioned prompts in `dream/prompts/` · ← T4, T17 · 1d
+  - Done when it returns valid findings on scripted sessions
+- [ ] **T19 Apply pass:** findings → ops with `changed_by=dream` and a reason; sets `dreamed_at` · ← T18 · ½d
+  - Done when episodes are marked and versions carry reasons
+- [ ] **T20 Consolidate pass:** split, merge, resolve contradictions, rebuild `memory.md` · ← T19 · 1d
+  - Done when split and merge show up in the scripted tests
+- [ ] **T21 CLI + worker:** `remfold dream`, APScheduler worker (6h default), `inspect`, `rollback --dream <id>`, `export` · ← T20 · 1d
+  - Done when all commands work against docker-compose
+- [ ] **T22 Scripted-session tests:** metric 1 → metric 2, project split, project merge; recorded LLM responses plus live variants · ← T20 · 1d
+  - Done when all three pass after a single dream
+- [ ] **T23 Prompt iteration** on a LoCoMo subset (time-boxed) · ← T7, T21 · ½–1d
+  - Done when derived beats episodic-only on the subset, or the gap is written down
+
+**M3:** the metric change, the split and the merge are all correct after one dream.
+
+## Week 4: Benchmark, docs and release (M4)
+
+- [ ] **T24 Ablation runners:** Floor, Ceiling, E, D-tools, D-dream, D-both, Remfold, Mem0; ingest conversations as episodes; accuracy, tokens, latency, dream cost; 3 repeats · ← T7, T21 · 1½d
+  - Done when `make bench BENCH=locomo` runs every setup
+- [ ] **T25 LongMemEval (s) loader**; ConvoMem 500-sample subset if time allows · ← T7 · ½–1d
+  - Done when the loaders feed the same runner
+- [ ] **T26 Mem0 baseline adapter** (same model and embedder) · ← T24 · ½d
+  - Done when Mem0 results appear in the table
+- [ ] **T27 Run the ablations and generate the report** (`bench/report.py`, mean ± spread) · ← T24–T26 · 1–2d
+  - Done when one command reproduces the table
+- [ ] **T28 README:** quickstart, architecture diagram, results, "inspired by the published MemCurrent design" · ← T27 · ½d
+  - Done when a fresh clone gets through the quickstart
+- [ ] **T29 Blog-style write-up** · ← T27 · 1d
+  - Done when the draft is finished
+- [ ] **T30 Release:** PyPI trusted publishing, tag `v0.1.0`, smoke test in a clean venv · ← T28 · ½d
+  - Done when v0.1.0 is on PyPI
+
+**Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
+
+## Gaps found in the original plan
+
+- **Embedding dimension:** `vector(1536)` is hard-coded, but the embedding model is meant to be swappable. Make the dimension a setting the migrations use (T2/T3).
+- **MCP alone can't log steps or inject `memory.md`:** an MCP server only answers tool calls. T13 adds Claude Code hooks or an MCP resource to fill that gap.
+- **Missing from the weekly lists:** the Claude Agent SDK adapter, `remfold rollback` and `remfold export` (now in T15 and T21).
+- **D-tools setup:** during ingestion an agent must call the memory tools so derived memory is written online (T24).
+- **Open question:** which benchmark LLM and embedding model to use (T27). Development now defaults to local Ollama (gemma4 and nomic-embed-text, 768 dimensions), which costs nothing but runs on CPU here. Before the benchmark, decide whether to stay local or use a hosted model as well, since a hosted model makes the Mem0 comparison and published results easier to reproduce. Changing the embedding model later needs a new database.
