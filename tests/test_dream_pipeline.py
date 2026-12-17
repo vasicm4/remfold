@@ -46,7 +46,7 @@ async def test_dream_writes_versions_with_reasons_and_marks_episodes(
     second = await log_session(episodes, NS, [("user", "hi"), ("assistant", "hello")])
     chat = FakeChat([json.dumps({"findings": [CORRECTION, NEW_FACT]})])
 
-    report = await Dreamer(pool, chat).dream(NS)
+    report = await Dreamer(pool, chat).dream(NS, consolidate=False)
 
     assert report.skipped is None and len(chat.calls) == 1  # both sessions in one batch
     run = report.run
@@ -96,7 +96,7 @@ async def test_one_dream_per_namespace_at_a_time(pool: AsyncConnectionPool) -> N
     assert busy.skipped.startswith("another dream") and busy.run is None
     assert (await DreamRunStore(pool).get(stale.id)).status == "running"
 
-    report = await Dreamer(pool, FakeChat(['{"findings": []}'])).dream(NS)
+    report = await Dreamer(pool, FakeChat(['{"findings": []}'])).dream(NS, consolidate=False)
     assert report.run.status == "succeeded" and report.findings == []
     assert await episodes.undreamed(NS) == []
     stale = await DreamRunStore(pool).get(stale.id)
@@ -159,3 +159,10 @@ def test_findings_to_ops() -> None:
     )
     assert ops[3].reason.startswith("2 findings: preference: ")
     assert ops[4].content == "# Unsorted\n\n- Lost fact.\n- Odd path."
+
+
+def test_a_multi_entry_replaces_is_added_not_applied() -> None:
+    memory = [memory_file("projects/falcon.md", METRIC_SEED)]
+    two_lines = "- Falcon is the user's checkout-latency project at Acme.\n" + OLD
+    [op] = findings_to_ops([finding(file="projects/falcon.md", replaces=two_lines)], memory)
+    assert op.op == "add"  # restructuring is left to the consolidate pass

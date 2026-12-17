@@ -30,16 +30,21 @@ def _cap(text: str, limit: int) -> str:
     return text[:limit] + f" [... {len(text) - limit} more characters]"
 
 
-def render_memory(files: Sequence[MemoryFile], budget: int) -> str:
+def render_memory(files: Sequence[MemoryFile], budget: int, *, dates: bool = False) -> str:
     """Memory files in path order: in full while they fit `budget`, then by
-    path and summary only. Paths are shown exactly as operations must use them."""
+    path and summary only. Paths are shown exactly as operations must use them.
+    With `dates`, each header gives the file's last update and size."""
     if not files:
         return "(memory is empty)"
     full: list[str] = []
     listed: list[str] = []
     for f in files:
         if len(f.content) <= budget:
-            full.append(f"=== {f.path} ===\n{f.content.rstrip()}")
+            meta = ""
+            if dates:
+                updated = f.updated_at.astimezone(UTC).strftime("%Y-%m-%d")
+                meta = f" (updated {updated}, {len(f.content)} characters)"
+            full.append(f"=== {f.path}{meta} ===\n{f.content.rstrip()}")
             budget -= len(f.content)
         else:
             listed.append(f"- {f.path}: {f.summary}")

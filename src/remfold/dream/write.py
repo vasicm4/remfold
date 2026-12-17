@@ -4,8 +4,8 @@ This is done in code, not by another LLM call: a finding already says what
 to remember, where, and which memory text it supersedes. So the pass costs
 nothing, and it cannot invent text the extract pass did not produce.
 
-- A finding whose `replaces` text occurs exactly once in a memory file
-  becomes an `update` of that text.
+- A finding whose `replaces` text is one line that occurs exactly once in a
+  memory file becomes an `update` of that text.
 - Every other finding becomes an `add`. The findings for one file are
   grouped into one operation, and a new file gets a heading.
 
@@ -21,7 +21,7 @@ from remfold.core.index import is_reserved
 from remfold.dream.extract import Finding
 from remfold.dream.ops import AddOp, Operation, UpdateOp
 
-WRITE_RULES_VERSION = "write_rules_v1"
+WRITE_RULES_VERSION = "write_rules_v2"
 MAX_REASON_CHARS = 500
 FALLBACK_PATH = "notes/unsorted.md"
 
@@ -72,7 +72,9 @@ def findings_to_ops(findings: Sequence[Finding], memory: Sequence[MemoryFile]) -
         if is_reserved(path):
             path = FALLBACK_PATH
         old = (finding.replaces or "").strip()
-        owner = _find_owner(files, path, old) if old else None
+        # Only a single entry may be replaced here: restructuring several
+        # entries at once is the consolidate pass's job, where it is checked.
+        owner = _find_owner(files, path, old) if old and "\n" not in old else None
         if owner is not None:
             new = _entry(finding.statement) if old.startswith(("- ", "* ")) else finding.statement
             updates.append(

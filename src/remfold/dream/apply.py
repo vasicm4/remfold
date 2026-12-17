@@ -85,9 +85,27 @@ def parse_ops(raw: Sequence[dict[str, Any]]) -> list[Operation]:
     return [_OPERATION.validate_python(item) for item in raw]
 
 
+_WORD = re.compile(r"[a-z0-9]{3,}")
+KEPT_WORDS = 0.7
+
+
 def _entries(content: str) -> list[str]:
     """A file's entries (chunks other than headings), whitespace-normalized."""
     return [" ".join(c.text.split()) for c in chunk_markdown(content) if not _HEADING.match(c.text)]
+
+
+def _words(text: str) -> set[str]:
+    return set(_WORD.findall(text.lower()))
+
+
+def _is_kept(entry: str, parts: Sequence[str]) -> bool:
+    """Whether the parts keep `entry`: verbatim in one part, or with at least 70%
+    of its words across the parts. A split may rename what an entry is about
+    ('Atlas' -> 'Atlas Ingest') or spread one entry over two parts."""
+    if any(entry in " ".join(part.split()) for part in parts):
+        return True
+    words = _words(entry)
+    return bool(words) and len(words & _words(" ".join(parts))) >= KEPT_WORDS * len(words)
 
 
 class _Applier:
@@ -116,13 +134,12 @@ class _Applier:
         b, kw = self.batch, self.kw
         source = await b.read(op.source)
         parts = [(normalize_path(p.path), p.content) for p in op.parts]
-        kept = " \n ".join(" ".join(content.split()) for _, content in parts)
-        lost = [e for e in _entries(source.content) if e not in kept]
+        lost = [e for e in _entries(source.content) if not _is_kept(e, [c for _, c in parts])]
         if lost:
             raise MemoryFileError(
                 f"split of {source.path!r} would drop {len(lost)} entr"
                 f"{'y' if len(lost) == 1 else 'ies'}, e.g. {lost[0][:80]!r}; every entry "
-                "must appear unchanged in one of the parts"
+                "must be kept in one of the parts"
             )
         for path, _ in parts:
             if path != source.path and await b.exists(path):

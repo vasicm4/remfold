@@ -12,15 +12,21 @@ from uuid import UUID
 from psycopg_pool import AsyncConnectionPool
 
 from remfold.core.episodes import EpisodeStore
-from remfold.core.files import FileStore
+from remfold.core.files import FileStore, MemoryFile
 from remfold.core.llm import ChatModel, LLMError
 from remfold.dream.apply import ApplyResult, apply_ops
+from remfold.dream.consolidate import (
+    CONSOLIDATE_PROMPT_VERSION,
+    SPLIT_CHARS,
+    needs_consolidation,
+    propose_consolidation,
+)
 from remfold.dream.context import batch_units, render_memory, session_units
 from remfold.dream.extract import EXTRACT_PROMPT_VERSION, Finding, extract
 from remfold.dream.runs import DreamRun, DreamRunStore
 from remfold.dream.write import WRITE_RULES_VERSION, findings_to_ops
 
-PROMPT_VERSION = f"{EXTRACT_PROMPT_VERSION}+{WRITE_RULES_VERSION}"
+PROMPT_VERSION = f"{EXTRACT_PROMPT_VERSION}+{WRITE_RULES_VERSION}+{CONSOLIDATE_PROMPT_VERSION}"
 
 
 @dataclass
@@ -30,6 +36,7 @@ class DreamReport:
     episodes: list[UUID] = field(default_factory=list)
     findings: list[Finding] = field(default_factory=list)
     applied: ApplyResult | None = None
+    consolidated: ApplyResult | None = None
     skipped: str | None = None  # why nothing ran: no new sessions, or another dream
 
 
@@ -44,6 +51,7 @@ class Dreamer:
         max_input_chars: int = 30_000,
         memory_chars: int = 20_000,
         max_episodes: int = 50,
+        split_chars: int = SPLIT_CHARS,
     ) -> None:
         self.pool = pool
         self.chat = chat
@@ -53,9 +61,15 @@ class Dreamer:
         self.max_input_chars = max_input_chars
         self.memory_chars = memory_chars
         self.max_episodes = max_episodes
+        self.split_chars = split_chars
 
-    async def dream(self, namespace: str) -> DreamReport:
-        """Dream over up to `max_episodes` closed, undreamed sessions."""
+    async def dream(self, namespace: str, *, consolidate: bool | None = None) -> DreamReport:
+        """Dream over up to `max_episodes` closed, undreamed sessions.
+
+        `consolidate`: None runs the consolidate pass when this dream changed
+        memory or a file is too large; True always runs it (even with no new
+        sessions); False never does.
+        """
         report = DreamReport(namespace)
         async with self.pool.connection() as lock_conn:
             await lock_conn.set_autocommit(True)
@@ -76,7 +90,7 @@ class Dreamer:
                         "error = 'interrupted' WHERE namespace = %s AND status = 'running'",
                         (namespace,),
                     )
-                    await self._dream(report)
+                    await self._dream(report, consolidate)
                 finally:
                     await lock_conn.execute(
                         "SELECT pg_advisory_unlock(hashtextextended('remfold.dream:' || %s, 0))",
@@ -86,41 +100,18 @@ class Dreamer:
                 await lock_conn.set_autocommit(False)
         return report
 
-    async def _dream(self, report: DreamReport) -> None:
+    async def _dream(self, report: DreamReport, consolidate: bool | None) -> None:
         ns = report.namespace
         episodes = await self.episodes.undreamed(ns, self.max_episodes)
-        if not episodes:
+        if not episodes and not consolidate:
             report.skipped = "no new sessions"
             return
         report.episodes = [e.id for e in episodes]
         run = await self.runs.start(ns, model=self.chat.model, prompt_version=PROMPT_VERSION)
         report.run = run
         try:
-            units = []
-            for episode in episodes:
-                transcript = await self.episodes.fetch_transcript(ns, episode.id)
-                units += session_units(transcript, self.max_input_chars)
-            memory_files = await self.files.list_files(ns)
-            memory = render_memory(memory_files, self.memory_chars)
-
-            extracted = await extract(self.chat, memory, batch_units(units, self.max_input_chars))
-            await self.runs.add_usage(run.id, extracted.usage.tokens_in, extracted.usage.tokens_out)
-            report.findings = extracted.findings
-
-            ops = findings_to_ops(extracted.findings, memory_files)
-            async with self.files.batch(ns) as batch:
-                report.applied = await apply_ops(
-                    self.files, ns, ops, dream_run_id=run.id, batch=batch
-                )
-                await batch.conn.execute(
-                    "UPDATE episodes SET dreamed_at = now() "
-                    "WHERE id = ANY(%s) AND dreamed_at IS NULL",
-                    (report.episodes,),
-                )
-                await batch.conn.execute(
-                    "UPDATE dream_runs SET episodes_in = %s WHERE id = %s",
-                    (report.episodes, run.id),
-                )
+            if episodes:
+                await self._extract_and_apply(report, run.id)
         except Exception as exc:
             report.run = await self.runs.finish(
                 run.id, "failed", error=f"{type(exc).__name__}: {exc}"
@@ -128,4 +119,56 @@ class Dreamer:
             if isinstance(exc, LLMError):
                 return  # a model failure is expected now and then: logged, retried next time
             raise
-        report.run = await self.runs.finish(run.id, "succeeded")
+
+        error = None
+        files = await self.files.list_files(ns)
+        if consolidate or (
+            consolidate is None and needs_consolidation(files, report.applied, self.split_chars)
+        ):
+            try:
+                await self._consolidate(report, run.id, files)
+            except LLMError as exc:
+                # The new facts are in; tidying can wait for the next dream.
+                error = f"consolidate pass failed: {exc}"
+        report.run = await self.runs.finish(run.id, "succeeded", error=error)
+
+    async def _extract_and_apply(self, report: DreamReport, run_id: UUID) -> None:
+        ns = report.namespace
+        units = []
+        for episode_id in report.episodes:
+            transcript = await self.episodes.fetch_transcript(ns, episode_id)
+            units += session_units(transcript, self.max_input_chars)
+        memory_files = await self.files.list_files(ns)
+        memory = render_memory(memory_files, self.memory_chars)
+
+        extracted = await extract(self.chat, memory, batch_units(units, self.max_input_chars))
+        await self.runs.add_usage(run_id, extracted.usage.tokens_in, extracted.usage.tokens_out)
+        report.findings = extracted.findings
+
+        ops = findings_to_ops(extracted.findings, memory_files)
+        async with self.files.batch(ns) as batch:
+            report.applied = await apply_ops(self.files, ns, ops, dream_run_id=run_id, batch=batch)
+            await batch.conn.execute(
+                "UPDATE episodes SET dreamed_at = now() WHERE id = ANY(%s) AND dreamed_at IS NULL",
+                (report.episodes,),
+            )
+            await batch.conn.execute(
+                "UPDATE dream_runs SET episodes_in = %s WHERE id = %s", (report.episodes, run_id)
+            )
+
+    async def _consolidate(
+        self, report: DreamReport, run_id: UUID, files: list[MemoryFile]
+    ) -> None:
+        if not files:
+            return
+        proposal = await propose_consolidation(
+            self.chat,
+            files,
+            report.applied,
+            memory_chars=self.memory_chars,
+            split_chars=self.split_chars,
+        )
+        await self.runs.add_usage(run_id, proposal.usage.tokens_in, proposal.usage.tokens_out)
+        report.consolidated = await apply_ops(
+            self.files, report.namespace, proposal.ops, dream_run_id=run_id
+        )

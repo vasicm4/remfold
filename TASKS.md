@@ -168,8 +168,18 @@ Known and left for later:
       - Loads up to 50 undreamed episodes, extracts, then applies the operations, marks the episodes `dreamed_at` and records `episodes_in` in one transaction.
       - Logs tokens and the prompt version.
       - An `LLMError` fails the run and leaves its episodes for the next dream. No new sessions means no run row at all.
-- [ ] **T20 Consolidate pass:** split, merge, resolve contradictions, rebuild `memory.md` · ← T19 · 1d
+- [x] **T20 Consolidate pass:** split, merge, resolve contradictions, rebuild `memory.md` · ← T19 · 1d
   - Done when split and merge show up in the scripted tests
+  - Notes:
+    - `dream/consolidate.py`: after apply, one call sees every file (with last-update date and size) and the changes this dream just made, and proposes split, merge, update or delete. These go through the T17 applier, at most 20 per call. `memory.md` is rebuilt by the file store.
+    - It runs when the dream changed memory or a file is over 4,000 characters. `dream(ns, consolidate=True)` forces it, even with no new sessions.
+    - It commits on its own: if it fails, the run still succeeds with the error noted, and the new facts are kept.
+    - The split check now accepts an entry when 70% of its words appear across the parts, because a real split renames things ("Atlas" becomes "Atlas Ingest"). The exact-match check refused real splits.
+  - Live probe (gemma4, the three scripted sessions):
+    - consolidate_v1 (abstract instructions) restructured nothing: one misquoted update was rejected, and it appended "(Merged into Heron)" to entries.
+    - consolidate_v2 checks in a fixed order (split, merge, contradiction, duplicate) and has two worked examples, on different project names than the tests. With it, both the split (Atlas into `atlas-ingest.md` and `atlas-insights.md`, every fact kept) and the merge (Kestrel into `heron.md`) happened. Each dream took 40–60s.
+    - The extract pass used `replaces` to quote several entries at once, and collapsed three Atlas facts into one sentence. So extract_v2 and write_rules_v2 allow only a single-line `replaces`; longer ones become adds, and consolidate restructures under the applier's checks.
+    - Left for T23: consolidate re-proposes updates already applied (rejected harmlessly), and merged files keep some redundancy.
 - [ ] **T21 CLI + worker:** `remfold dream`, APScheduler worker (6h default), `inspect`, `rollback --dream <id>`, `export` · ← T20 · 1d
   - Done when all commands work against docker-compose
 - [ ] **T22 Scripted-session tests:** metric 1 → metric 2, project split, project merge; recorded LLM responses plus live variants · ← T20 · 1d

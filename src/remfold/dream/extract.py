@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from remfold.core.llm import ChatModel, Usage
 from remfold.dream.context import SessionUnit, load_prompt
 
-EXTRACT_PROMPT_VERSION = "extract_v1"
+EXTRACT_PROMPT_VERSION = "extract_v2"
 
 
 Kind = Literal["preference", "fact", "event", "decision", "correction", "workflow"]
