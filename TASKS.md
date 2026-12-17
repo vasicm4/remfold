@@ -107,8 +107,17 @@ Known and left for later:
 
     It targets LangChain 1.x `create_agent`, because `langgraph.prebuilt.create_react_agent` is deprecated in LangGraph 1.0. CI now syncs `--all-extras` so the adapter tests run there.
   - Checked live (Dec 17) against docker-compose and Ollama gemma4. In session 1 the agent saved "never write scripts in /tmp; use ./scratch" with `add_memory`. Session 2, a new process, answered "Based on your saved preferences ... `./scratch/cleanup_logs.sh`". Both episodes were logged, closed and embedded.
-- [ ] **T15 OpenAI Agents SDK adapter + Claude Agent SDK adapter + examples** · ← T14 · 1d
+- [x] **T15 OpenAI Agents SDK adapter + Claude Agent SDK adapter + examples** · ← T14 · 1d
   - Done when both examples run
+  - Notes: both are built like the LangGraph adapter: the tools from the T11 specs, plus a `session()` that builds the memory prompt and logs the session.
+    - `sdk/openai_agents.py` (extra `remfold[openai-agents]`): `function_tools()` gives `FunctionTool`s with `strict_json_schema=False`, because strict mode can't express optional fields. `OpenAIAgentsMemory.session()` gives `instructions(base)` and `log_turn(user_input, result)`, which logs the user message and the run's `new_items`, pairing each tool output with its call by `call_id`. Remfold never sends traces; the example and tests turn Agents SDK tracing off, since by default it exports to OpenAI whenever a key is set.
+    - `sdk/claude_agent.py` (extra `remfold[claude-agent]`): `sdk_mcp_server()` is an in-process SDK MCP server. `ClaudeAgentMemory.session()` gives `options(...)`, which adds the server, allows `mcp__remfold__*`, and appends memory to a string prompt or a preset's `append`; and `log_prompt()` / `log(message)` for the stream. Subagent messages (`parent_tool_use_id`) aren't logged.
+    - Examples: `examples/openai_agents_agent.py` (LitellmModel, so any `REMFOLD_LLM_MODEL`) and `examples/claude_agent.py` (built-in tools off, user settings not loaded).
+  - Checked live (Dec 17), both in two separate sessions against docker-compose:
+    - OpenAI Agents with gemma4 saved the /tmp rule, then said "Based on your saved preferences ... `./scratch/cleanup_logs.sh`".
+    - Claude Agent SDK with haiku did the same ("Per your saved preference, scripts go in `./scratch`").
+
+    Episodes from all three harnesses have the same shape (`user, tool_call, tool_result, assistant`).
 - [ ] **T16 E2E "never write to /tmp":** through both the SDK and MCP · ← T13, T14 · ½d
   - Done when it passes under the live marker
 

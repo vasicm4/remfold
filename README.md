@@ -29,18 +29,21 @@ agent frameworks:
 ```python
 from langchain.agents import create_agent
 from remfold.sdk import Remfold
-from remfold.sdk.langgraph import LangGraphMemory   # pip install "remfold[langgraph]"
+from remfold.sdk.langgraph import LangGraphMemory  # pip install "remfold[langgraph]"
 
 memory = await Remfold.connect()
 lg = LangGraphMemory(memory, "alice")
-async with lg.session() as session:            # one episode per conversation
+async with lg.session() as session:  # one episode per conversation
     agent = create_agent(model, lg.tools, system_prompt=session.system_prompt(BASE))
     result = await agent.ainvoke({"messages": [("user", text)]})
-    await session.log(result["messages"])      # only new messages are logged
+    await session.log(result["messages"])  # only new messages are logged
 ```
 
-[`examples/langgraph_agent.py`](examples/langgraph_agent.py) runs this against
-docker-compose and local Ollama.
+The OpenAI Agents SDK (`remfold[openai-agents]`, `OpenAIAgentsMemory`) and the
+Claude Agent SDK (`remfold[claude-agent]`, `ClaudeAgentMemory`) adapters work the
+same way. There is an example for each in [`examples/`](examples/). The LangGraph
+and OpenAI ones run on local Ollama against docker-compose; the Claude one needs
+the Claude Code CLI.
 
 ## Use it from Claude Code (MCP)
 
