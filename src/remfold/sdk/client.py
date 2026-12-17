@@ -21,7 +21,7 @@ from remfold.core.db import open_pool
 from remfold.core.embed_queue import EmbeddingWorker
 from remfold.core.episodes import EpisodeStore
 from remfold.core.files import ChangedBy, FileStore
-from remfold.core.llm import Embedder, get_embedder
+from remfold.core.llm import Embedder, LLMError, get_embedder
 from remfold.core.migrate import migrate
 from remfold.core.search import Searcher
 from remfold.plugins import MemoryPlugin
@@ -94,17 +94,26 @@ class Remfold:
         """Session hooks (memory prompt, step logger, session end) for `namespace`."""
         return MemoryPlugin(namespace, episodes=self.episodes, files=self.files, **kwargs)
 
-    async def flush(self) -> None:
+    async def flush(self, max_wait: float | None = 60.0) -> bool:
         """Embed everything waiting, so it can be found by meaning straight away.
 
-        Waits as long as the embedding model takes; wrap it in `asyncio.timeout()`
-        to bound the wait.
+        Returns False if that took longer than `max_wait` seconds (for example
+        because the embedding model is down); the rows are embedded later.
         """
-        if self.worker is None:
-            await EmbeddingWorker(self.pool, self.embedder).drain()
-            return
-        self.worker.notify()
-        await self.worker.wait_idle()
+        try:
+            async with asyncio.timeout(max_wait):
+                if self.worker is None:
+                    await EmbeddingWorker(self.pool, self.embedder).drain()
+                else:
+                    self.worker.notify()
+                    await self.worker.wait_idle()
+        except TimeoutError:
+            log.warning("embeddings still pending after %ss; they will be done later", max_wait)
+            return False
+        except LLMError:
+            log.warning("embedding model unavailable; rows will be embedded later", exc_info=True)
+            return False
+        return True
 
     async def close(self) -> None:
         if self.worker:

@@ -233,7 +233,7 @@ class MemoryTools:
         try:
             args = spec.args.model_validate(arguments or {})
         except ValidationError as exc:
-            return ToolOutput(_validation_message(exc), is_error=True)
+            return ToolOutput(validation_message(exc), is_error=True)
         try:
             text = await getattr(self, name)(args)
         except (MemoryFileError, EpisodeNotFound, ValueError) as exc:
@@ -311,7 +311,8 @@ class MemoryTools:
         return "\n".join(lines)
 
 
-def _validation_message(exc: ValidationError) -> str:
+def validation_message(exc: ValidationError) -> str:
+    """A ValidationError as one line the model can act on."""
     problems = []
     for err in exc.errors():
         where = ".".join(str(p) for p in err["loc"])

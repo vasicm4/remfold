@@ -99,8 +99,14 @@ Known and left for later:
     - Claude Code 2.1.352 (`claude -p --mcp-config`, haiku) listed all five tools, saved with `add_memory` (`changed_by=agent`, with the model's reason), and found it with `search_memory`;
     - with the hooks, it answered from the injected index without calling a tool, and SessionEnd logged the closed episode;
     - `--transport http` served the tools on `/mcp`.
-- [ ] **T14 SDK client + LangGraph adapter + example** (`examples/langgraph_agent.py`) · ← T11, T12 · 1d
+- [x] **T14 SDK client + LangGraph adapter + example** (`examples/langgraph_agent.py`) · ← T11, T12 · 1d
   - Done when the example runs against docker-compose
+  - Notes: the client is `remfold.sdk.Remfold` (from T13). `flush(max_wait=60)` embeds what is pending and returns False rather than hanging if the embedder is down. `sdk/langgraph.py` (extra `remfold[langgraph]`) has:
+    - `langchain_tools(memory_tools)`: async `StructuredTool`s whose `args_schema` is the T11 models. Tool and validation errors go back to the model as error `ToolMessage`s with the detailed message.
+    - `LangGraphMemory(memory, ns)`, with `.tools` and `session()`. The session gives `system_prompt(base)` and `log(messages)`, which logs a graph's messages after each turn and skips ones it has seen (by message ID). System messages aren't logged.
+
+    It targets LangChain 1.x `create_agent`, because `langgraph.prebuilt.create_react_agent` is deprecated in LangGraph 1.0. CI now syncs `--all-extras` so the adapter tests run there.
+  - Checked live (Dec 17) against docker-compose and Ollama gemma4. In session 1 the agent saved "never write scripts in /tmp; use ./scratch" with `add_memory`. Session 2, a new process, answered "Based on your saved preferences ... `./scratch/cleanup_logs.sh`". Both episodes were logged, closed and embedded.
 - [ ] **T15 OpenAI Agents SDK adapter + Claude Agent SDK adapter + examples** · ← T14 · 1d
   - Done when both examples run
 - [ ] **T16 E2E "never write to /tmp":** through both the SDK and MCP · ← T13, T14 · ½d
