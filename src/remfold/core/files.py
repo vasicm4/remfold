@@ -20,10 +20,12 @@ never written directly, with no history and no chunks.
 """
 
 import re
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from typing import Any
 from uuid import UUID
 
 from psycopg import AsyncConnection
@@ -325,161 +327,50 @@ class FileStore:
 
     # ------------------------------------------------------------ writes
 
-    async def add(
-        self,
-        namespace: str,
-        path: str,
-        content: str,
-        *,
-        reason: str,
-        changed_by: ChangedBy | str = ChangedBy.AGENT,
-        dream_run_id: UUID | None = None,
-        expected_version: int | None = None,
-    ) -> MemoryFile:
-        """Create the file, or append `content` to it on a new line."""
-        addition = normalize_content(content)
-        if not addition:
-            raise ValueError("content must not be empty")
+    @asynccontextmanager
+    async def batch(self, namespace: str) -> AsyncIterator["FileBatch"]:
+        """Several changes in one transaction under the namespace lock.
 
-        def change(current: MemoryFile | None) -> str:
-            if current is None or not current.content:
-                return addition
-            sep = "\n" if addition.startswith("#") else ""  # blank line before a heading
-            return current.content + sep + addition
-
-        return await self._change(
-            namespace,
-            path,
-            change,
-            op=Op.ADD,
-            reason=reason,
-            changed_by=changed_by,
-            dream_run_id=dream_run_id,
-            expected_version=expected_version,
-        )
-
-    async def write(
-        self,
-        namespace: str,
-        path: str,
-        content: str,
-        *,
-        reason: str,
-        changed_by: ChangedBy | str = ChangedBy.USER,
-        op: Op | str | None = None,
-        dream_run_id: UUID | None = None,
-        expected_version: int | None = None,
-        create: bool = True,
-    ) -> MemoryFile:
-        """Replace the whole file (creating it unless `create` is False).
-
-        `op` is recorded in the history; by default 'add' for a new file and
-        'update' otherwise. Dreaming passes 'split', 'merge' or 'rollback'.
+        The index is regenerated once at the end, and nothing is visible to
+        others until the block exits. An exception rolls every change back.
+        `FileBatch.conn` is the transaction's connection, for writing other
+        rows (such as a dream run's bookkeeping) atomically with the files.
         """
-        new_content = normalize_content(content)
-        if not new_content:
-            raise ValueError("content must not be empty; use delete() to remove a file")
-        if op is not None and Op(op) is Op.DELETE:
-            raise ValueError("write() cannot record a delete; use delete()")
+        _check_namespace(namespace)
+        async with self.pool.connection() as conn:
+            async with conn.transaction():
+                await self._lock_namespace(conn, namespace)
+                batch = FileBatch(self, conn, namespace)
+                yield batch
+                if batch.changed:
+                    await self._after_change(conn, namespace)
+            if batch.changed and self.on_write:
+                self.on_write()
 
-        def change(current: MemoryFile | None) -> str:
-            if current is None and not create:
-                raise FileNotFound(f"no memory file at {normalize_path(path)!r}")
-            return new_content
+    async def add(self, namespace: str, path: str, content: str, **kwargs: Any) -> MemoryFile:
+        """Create the file, or append `content` to it on a new line. See `FileBatch.add`."""
+        async with self.batch(namespace) as b:
+            return await b.add(path, content, **kwargs)
 
-        return await self._change(
-            namespace,
-            path,
-            change,
-            op=op,
-            reason=reason,
-            changed_by=changed_by,
-            dream_run_id=dream_run_id,
-            expected_version=expected_version,
-        )
+    async def write(self, namespace: str, path: str, content: str, **kwargs: Any) -> MemoryFile:
+        """Replace the whole file (creating it unless `create=False`). See `FileBatch.write`."""
+        kwargs.setdefault("changed_by", ChangedBy.USER)
+        async with self.batch(namespace) as b:
+            return await b.write(path, content, **kwargs)
 
     async def update(
-        self,
-        namespace: str,
-        path: str,
-        old_text: str,
-        new_text: str,
-        *,
-        reason: str,
-        changed_by: ChangedBy | str = ChangedBy.AGENT,
-        dream_run_id: UUID | None = None,
-        expected_version: int | None = None,
+        self, namespace: str, path: str, old_text: str, new_text: str, **kwargs: Any
     ) -> MemoryFile:
-        """Replace the one occurrence of `old_text` with `new_text`."""
-        old_text, new_text = normalize_text(old_text), normalize_text(new_text)
-        if not old_text.strip():
-            raise ValueError("old_text must not be empty")
-
-        def change(current: MemoryFile | None) -> str | None:
-            if current is None:
-                raise FileNotFound(f"no memory file at {normalize_path(path)!r}")
-            content = current.content
-            start, end = find_once(content, old_text, "old_text")
-            if not new_text.strip():
-                return remove_text(content, start, end)
-            # Keep the line structure when the two texts disagree on a final newline.
-            replacement = new_text
-            if content[end - 1] == "\n" and not replacement.endswith("\n"):
-                replacement += "\n"
-            elif content[end - 1] != "\n":
-                replacement = replacement.rstrip("\n")
-            return content[:start] + replacement + content[end:]
-
-        return await self._change(
-            namespace,
-            path,
-            change,
-            op=Op.UPDATE,
-            reason=reason,
-            changed_by=changed_by,
-            dream_run_id=dream_run_id,
-            expected_version=expected_version,
-        )
+        """Replace the one occurrence of `old_text`. See `FileBatch.update`."""
+        async with self.batch(namespace) as b:
+            return await b.update(path, old_text, new_text, **kwargs)
 
     async def delete(
-        self,
-        namespace: str,
-        path: str,
-        text: str | None = None,
-        *,
-        reason: str,
-        changed_by: ChangedBy | str = ChangedBy.AGENT,
-        dream_run_id: UUID | None = None,
-        expected_version: int | None = None,
+        self, namespace: str, path: str, text: str | None = None, **kwargs: Any
     ) -> MemoryFile:
-        """Remove the one occurrence of `text`, or the whole file when `text` is None.
-
-        A file left with no text is removed. The returned file has `deleted_at`
-        set when the file was removed.
-        """
-        if text is not None:
-            text = normalize_text(text)
-            if not text.strip():
-                raise ValueError("text must not be empty; pass None to delete the whole file")
-
-        def change(current: MemoryFile | None) -> str | None:
-            if current is None:
-                raise FileNotFound(f"no memory file at {normalize_path(path)!r}")
-            if text is None:
-                return None
-            start, end = find_once(current.content, text)
-            return remove_text(current.content, start, end)
-
-        return await self._change(
-            namespace,
-            path,
-            change,
-            op=Op.DELETE,
-            reason=reason,
-            changed_by=changed_by,
-            dream_run_id=dream_run_id,
-            expected_version=expected_version,
-        )
+        """Remove `text`, or the whole file when it is None. See `FileBatch.delete`."""
+        async with self.batch(namespace) as b:
+            return await b.delete(path, text, **kwargs)
 
     # ------------------------------------------------------------ internals
 
@@ -494,85 +385,6 @@ class FileStore:
             (namespace, path),
         )
         return await cur.fetchone()
-
-    async def _change(
-        self,
-        namespace: str,
-        path: str,
-        change: ContentChange,
-        *,
-        op: Op | str | None,
-        reason: str,
-        changed_by: ChangedBy | str,
-        dream_run_id: UUID | None,
-        expected_version: int | None,
-    ) -> MemoryFile:
-        _check_namespace(namespace)
-        path = normalize_path(path)
-        if is_reserved(path):
-            raise InvalidPath(
-                f"{INDEX_PATH} is generated from the other files and cannot be written; "
-                "change those files instead"
-            )
-        reason = _check_reason(reason)
-        changed_by = ChangedBy(changed_by)
-        if (changed_by is ChangedBy.DREAM) != (dream_run_id is not None):
-            raise ValueError("dream_run_id is required for, and only for, changed_by='dream'")
-
-        async with self.pool.connection() as conn, conn.transaction():
-            await self._lock_namespace(conn, namespace)
-            current = await self._live(conn, namespace, path, lock=True)
-            if expected_version is not None:
-                actual = current.version if current else 0
-                if actual != expected_version:
-                    raise VersionConflict(
-                        f"{path!r} is at version {actual}, not {expected_version}; "
-                        "fetch it again and retry"
-                    )
-            new_content = change(current)
-            if new_content is not None:
-                new_content = normalize_content(new_content) or None  # blank means removed
-            if current is not None and new_content == current.content:
-                return current  # nothing changed: no new version
-            if new_content is not None and len(new_content) > self.max_file_chars:
-                raise FileTooLarge(
-                    f"{path!r} would be {len(new_content)} characters, over the "
-                    f"{self.max_file_chars} limit; split it into several files"
-                )
-
-            if current is None:
-                assert new_content is not None  # change() raises for a missing file
-                await self._check_tree(conn, namespace, path)
-                file = await self._insert(conn, namespace, path, new_content)
-                record_op = Op(op) if op else Op.ADD
-            elif new_content is None:
-                file = await self._mark_deleted(conn, current.id)
-                record_op = Op.DELETE  # whichever call emptied the file
-            else:
-                file = await self._update(conn, current.id, new_content)
-                record_op = Op(op) if op else Op.UPDATE
-
-            await conn.execute(
-                """
-                INSERT INTO file_versions
-                    (file_id, version, content, op, changed_by, reason, dream_run_id)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
-                """,
-                (
-                    file.id,
-                    file.version,
-                    file.content,
-                    record_op.value,
-                    changed_by.value,
-                    reason,
-                    dream_run_id,
-                ),
-            )
-            await self._rebuild_chunks(conn, file)
-            await self._after_change(conn, namespace)
-        if self.on_write:
-            self.on_write()
-        return file
 
     async def _after_change(self, conn: AsyncConnection, namespace: str) -> None:
         """Regenerate the index, inside the write transaction and under its lock."""
@@ -690,3 +502,262 @@ class FileStore:
                 "texts": [c.text for c in chunks],
             },
         )
+
+
+class FileBatch:
+    """Changes to one namespace inside one transaction. Get one from `FileStore.batch()`.
+
+    Every change records a version with who made it and why. Reads see the
+    batch's own earlier changes.
+    """
+
+    def __init__(self, store: FileStore, conn: AsyncConnection, namespace: str) -> None:
+        self.store = store
+        self.conn = conn
+        self.namespace = namespace
+        self.changed = False
+
+    # ------------------------------------------------------------ reads
+
+    async def read(self, path: str) -> MemoryFile:
+        path = normalize_path(path)
+        file = await self.store._live(self.conn, self.namespace, path)
+        if file is None:
+            raise FileNotFound(f"no memory file at {path!r}")
+        return file
+
+    async def exists(self, path: str) -> bool:
+        return await self.store._live(self.conn, self.namespace, normalize_path(path)) is not None
+
+    async def list_files(self) -> list[MemoryFile]:
+        cur = self.conn.cursor(row_factory=class_row(MemoryFile))
+        await cur.execute(
+            f"SELECT {_FILE_COLS} FROM memory_files "
+            "WHERE namespace = %s AND deleted_at IS NULL AND path <> %s ORDER BY path",
+            (self.namespace, INDEX_PATH),
+        )
+        return await cur.fetchall()
+
+    # ------------------------------------------------------------ writes
+
+    async def add(
+        self,
+        path: str,
+        content: str,
+        *,
+        reason: str,
+        changed_by: ChangedBy | str = ChangedBy.AGENT,
+        dream_run_id: UUID | None = None,
+        expected_version: int | None = None,
+    ) -> MemoryFile:
+        """Create the file, or append `content` to it on a new line."""
+        addition = normalize_content(content)
+        if not addition:
+            raise ValueError("content must not be empty")
+
+        def change(current: MemoryFile | None) -> str:
+            if current is None or not current.content:
+                return addition
+            sep = "\n" if addition.startswith("#") else ""  # blank line before a heading
+            return current.content + sep + addition
+
+        return await self._change(
+            path,
+            change,
+            op=Op.ADD,
+            reason=reason,
+            changed_by=changed_by,
+            dream_run_id=dream_run_id,
+            expected_version=expected_version,
+        )
+
+    async def write(
+        self,
+        path: str,
+        content: str,
+        *,
+        reason: str,
+        changed_by: ChangedBy | str = ChangedBy.USER,
+        op: Op | str | None = None,
+        dream_run_id: UUID | None = None,
+        expected_version: int | None = None,
+        create: bool = True,
+    ) -> MemoryFile:
+        """Replace the whole file (creating it unless `create` is False).
+
+        `op` is recorded in the history; by default 'add' for a new file and
+        'update' otherwise. Dreaming passes 'split', 'merge' or 'rollback'.
+        """
+        new_content = normalize_content(content)
+        if not new_content:
+            raise ValueError("content must not be empty; use delete() to remove a file")
+        if op is not None and Op(op) is Op.DELETE:
+            raise ValueError("write() cannot record a delete; use delete()")
+
+        def change(current: MemoryFile | None) -> str:
+            if current is None and not create:
+                raise FileNotFound(f"no memory file at {normalize_path(path)!r}")
+            return new_content
+
+        return await self._change(
+            path,
+            change,
+            op=op,
+            reason=reason,
+            changed_by=changed_by,
+            dream_run_id=dream_run_id,
+            expected_version=expected_version,
+        )
+
+    async def update(
+        self,
+        path: str,
+        old_text: str,
+        new_text: str,
+        *,
+        reason: str,
+        changed_by: ChangedBy | str = ChangedBy.AGENT,
+        dream_run_id: UUID | None = None,
+        expected_version: int | None = None,
+    ) -> MemoryFile:
+        """Replace the one occurrence of `old_text` with `new_text`."""
+        old_text, new_text = normalize_text(old_text), normalize_text(new_text)
+        if not old_text.strip():
+            raise ValueError("old_text must not be empty")
+
+        def change(current: MemoryFile | None) -> str | None:
+            if current is None:
+                raise FileNotFound(f"no memory file at {normalize_path(path)!r}")
+            content = current.content
+            start, end = find_once(content, old_text, "old_text")
+            if not new_text.strip():
+                return remove_text(content, start, end)
+            # Keep the line structure when the two texts disagree on a final newline.
+            replacement = new_text
+            if content[end - 1] == "\n" and not replacement.endswith("\n"):
+                replacement += "\n"
+            elif content[end - 1] != "\n":
+                replacement = replacement.rstrip("\n")
+            return content[:start] + replacement + content[end:]
+
+        return await self._change(
+            path,
+            change,
+            op=Op.UPDATE,
+            reason=reason,
+            changed_by=changed_by,
+            dream_run_id=dream_run_id,
+            expected_version=expected_version,
+        )
+
+    async def delete(
+        self,
+        path: str,
+        text: str | None = None,
+        *,
+        reason: str,
+        changed_by: ChangedBy | str = ChangedBy.AGENT,
+        dream_run_id: UUID | None = None,
+        expected_version: int | None = None,
+    ) -> MemoryFile:
+        """Remove the one occurrence of `text`, or the whole file when `text` is None.
+
+        A file left with no text is removed. The returned file has `deleted_at`
+        set when the file was removed.
+        """
+        if text is not None:
+            text = normalize_text(text)
+            if not text.strip():
+                raise ValueError("text must not be empty; pass None to delete the whole file")
+
+        def change(current: MemoryFile | None) -> str | None:
+            if current is None:
+                raise FileNotFound(f"no memory file at {normalize_path(path)!r}")
+            if text is None:
+                return None
+            start, end = find_once(current.content, text)
+            return remove_text(current.content, start, end)
+
+        return await self._change(
+            path,
+            change,
+            op=Op.DELETE,
+            reason=reason,
+            changed_by=changed_by,
+            dream_run_id=dream_run_id,
+            expected_version=expected_version,
+        )
+
+    async def _change(
+        self,
+        path: str,
+        change: ContentChange,
+        *,
+        op: Op | str | None,
+        reason: str,
+        changed_by: ChangedBy | str,
+        dream_run_id: UUID | None,
+        expected_version: int | None,
+    ) -> MemoryFile:
+        store, conn, namespace = self.store, self.conn, self.namespace
+        path = normalize_path(path)
+        if is_reserved(path):
+            raise InvalidPath(
+                f"{INDEX_PATH} is generated from the other files and cannot be written; "
+                "change those files instead"
+            )
+        reason = _check_reason(reason)
+        changed_by = ChangedBy(changed_by)
+        if (changed_by is ChangedBy.DREAM) != (dream_run_id is not None):
+            raise ValueError("dream_run_id is required for, and only for, changed_by='dream'")
+
+        current = await store._live(conn, namespace, path, lock=True)
+        if expected_version is not None:
+            actual = current.version if current else 0
+            if actual != expected_version:
+                raise VersionConflict(
+                    f"{path!r} is at version {actual}, not {expected_version}; "
+                    "fetch it again and retry"
+                )
+        new_content = change(current)
+        if new_content is not None:
+            new_content = normalize_content(new_content) or None  # blank means removed
+        if current is not None and new_content == current.content:
+            return current  # nothing changed: no new version
+        if new_content is not None and len(new_content) > store.max_file_chars:
+            raise FileTooLarge(
+                f"{path!r} would be {len(new_content)} characters, over the "
+                f"{store.max_file_chars} limit; split it into several files"
+            )
+
+        if current is None:
+            assert new_content is not None  # change() raises for a missing file
+            await store._check_tree(conn, namespace, path)
+            file = await store._insert(conn, namespace, path, new_content)
+            record_op = Op(op) if op else Op.ADD
+        elif new_content is None:
+            file = await store._mark_deleted(conn, current.id)
+            record_op = Op.DELETE  # whichever call emptied the file
+        else:
+            file = await store._update(conn, current.id, new_content)
+            record_op = Op(op) if op else Op.UPDATE
+
+        await conn.execute(
+            """
+            INSERT INTO file_versions
+                (file_id, version, content, op, changed_by, reason, dream_run_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                file.id,
+                file.version,
+                file.content,
+                record_op.value,
+                changed_by.value,
+                reason,
+                dream_run_id,
+            ),
+        )
+        await store._rebuild_chunks(conn, file)
+        self.changed = True
+        return file

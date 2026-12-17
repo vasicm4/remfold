@@ -1,0 +1,216 @@
+"""Apply dream operations to derived memory: validated, versioned and atomic.
+
+All operations of one call run in one transaction, in order, each inside a
+savepoint, and each sees the effect of the ones before it. Every change is
+recorded with `changed_by='dream'`, the dream run's ID and the operation's
+reason, and the run's `ops_applied` / `ops_rejected` are updated in the same
+transaction.
+
+An operation that cannot be applied (text not found, a path that exists, a
+split that would lose an entry...) is rolled back on its own and recorded as
+rejected. With `strict=True` it instead rolls back the whole call and raises
+`OpRejected`, so nothing at all is written.
+"""
+
+import json
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any
+from uuid import UUID
+
+from pydantic import TypeAdapter
+
+from remfold.core.chunking import chunk_markdown
+from remfold.core.files import (
+    ChangedBy,
+    FileBatch,
+    FileExists,
+    FileStore,
+    MemoryFileError,
+    Op,
+    normalize_path,
+)
+from remfold.dream.ops import AddOp, DeleteOp, MergeOp, Operation, SplitOp, UpdateOp
+
+_OPERATION = TypeAdapter(Operation)
+_HEADING = re.compile(r"^#{1,6}(\s|$)")
+
+
+class OpRejected(Exception):
+    """An operation could not be applied (strict mode: nothing was written)."""
+
+    def __init__(self, index: int, op: Operation, error: str) -> None:
+        super().__init__(f"operation {index} ({op.op}) rejected: {error}")
+        self.index = index
+        self.op = op
+        self.error = error
+
+
+@dataclass(frozen=True)
+class OpOutcome:
+    index: int
+    op: Operation
+    files: list[tuple[str, int]] = field(default_factory=list)  # (path, version) written
+    error: str | None = None
+
+    @property
+    def applied(self) -> bool:
+        return self.error is None
+
+    def record(self) -> dict[str, Any]:
+        out = {"index": self.index, **self.op.model_dump(mode="json")}
+        if self.applied:
+            out["files"] = [{"path": p, "version": v} for p, v in self.files]
+        else:
+            out["error"] = self.error
+        return out
+
+
+@dataclass(frozen=True)
+class ApplyResult:
+    outcomes: list[OpOutcome]
+
+    @property
+    def applied(self) -> list[OpOutcome]:
+        return [o for o in self.outcomes if o.applied]
+
+    @property
+    def rejected(self) -> list[OpOutcome]:
+        return [o for o in self.outcomes if not o.applied]
+
+
+def parse_ops(raw: Sequence[dict[str, Any]]) -> list[Operation]:
+    """Validate raw dicts as operations (raises pydantic.ValidationError)."""
+    return [_OPERATION.validate_python(item) for item in raw]
+
+
+def _entries(content: str) -> list[str]:
+    """A file's entries (chunks other than headings), whitespace-normalized."""
+    return [" ".join(c.text.split()) for c in chunk_markdown(content) if not _HEADING.match(c.text)]
+
+
+class _Applier:
+    def __init__(self, batch: FileBatch, dream_run_id: UUID) -> None:
+        self.batch = batch
+        self.kw: dict[str, Any] = {"changed_by": ChangedBy.DREAM, "dream_run_id": dream_run_id}
+
+    async def run(self, op: Operation) -> list[tuple[str, int]]:
+        b, kw = self.batch, self.kw
+        if isinstance(op, AddOp):
+            f = await b.add(op.path, op.content, reason=op.reason, **kw)
+            return [(f.path, f.version)]
+        if isinstance(op, UpdateOp):
+            f = await b.update(op.path, op.old_text, op.new_text, reason=op.reason, **kw)
+            return [(f.path, f.version)]
+        if isinstance(op, DeleteOp):
+            f = await b.delete(op.path, op.text, reason=op.reason, **kw)
+            return [(f.path, f.version)]
+        if isinstance(op, SplitOp):
+            return await self._split(op)
+        if isinstance(op, MergeOp):
+            return await self._merge(op)
+        raise AssertionError(f"unknown operation {op!r}")
+
+    async def _split(self, op: SplitOp) -> list[tuple[str, int]]:
+        b, kw = self.batch, self.kw
+        source = await b.read(op.source)
+        parts = [(normalize_path(p.path), p.content) for p in op.parts]
+        kept = " \n ".join(" ".join(content.split()) for _, content in parts)
+        lost = [e for e in _entries(source.content) if e not in kept]
+        if lost:
+            raise MemoryFileError(
+                f"split of {source.path!r} would drop {len(lost)} entr"
+                f"{'y' if len(lost) == 1 else 'ies'}, e.g. {lost[0][:80]!r}; every entry "
+                "must appear unchanged in one of the parts"
+            )
+        for path, _ in parts:
+            if path != source.path and await b.exists(path):
+                raise FileExists(f"split part {path!r} already exists; choose a new path")
+        written: list[tuple[str, int]] = []
+        # Remove the source first when no part keeps its path, so a part may
+        # turn it into a folder ('projects' -> 'projects/a.md').
+        if source.path not in {p for p, _ in parts}:
+            f = await b.delete(source.path, reason=f"split: {op.reason}", **kw)
+            written.append((f.path, f.version))
+        for path, content in parts:
+            f = await b.write(path, content, reason=op.reason, op=Op.SPLIT, **kw)
+            written.append((f.path, f.version))
+        return written
+
+    async def _merge(self, op: MergeOp) -> list[tuple[str, int]]:
+        b, kw = self.batch, self.kw
+        sources = [normalize_path(s) for s in op.sources]
+        for path in sources:
+            await b.read(path)  # each source must exist
+        target = normalize_path(op.target)
+        if target not in sources and await b.exists(target):
+            raise FileExists(f"merge target {target!r} already exists and is not a source")
+        written: list[tuple[str, int]] = []
+        # Remove the other sources first, so the target may take a freed path.
+        for path in sources:
+            if path != target:
+                f = await b.delete(path, reason=f"merged into {target}: {op.reason}", **kw)
+                written.append((f.path, f.version))
+        f = await b.write(target, op.content, reason=op.reason, op=Op.MERGE, **kw)
+        written.append((f.path, f.version))
+        return written
+
+
+async def apply_ops(
+    files: FileStore,
+    namespace: str,
+    ops: Sequence[Operation],
+    *,
+    dream_run_id: UUID,
+    strict: bool = False,
+    batch: FileBatch | None = None,
+) -> ApplyResult:
+    """Apply `ops` for a dream run. Pass `batch` to share the caller's transaction."""
+    if batch is None:
+        async with files.batch(namespace) as own:
+            return await apply_ops(
+                files, namespace, ops, dream_run_id=dream_run_id, strict=strict, batch=own
+            )
+    if batch.namespace != namespace:
+        raise ValueError("the batch belongs to another namespace")
+    await _check_run(batch, namespace, dream_run_id)
+
+    applier = _Applier(batch, dream_run_id)
+    outcomes: list[OpOutcome] = []
+    for index, op in enumerate(ops):
+        try:
+            async with batch.conn.transaction():  # a savepoint per operation
+                written = await applier.run(op)
+        except (MemoryFileError, ValueError) as exc:
+            if strict:
+                raise OpRejected(index, op, str(exc)) from exc
+            outcomes.append(OpOutcome(index, op, error=str(exc)))
+            continue
+        outcomes.append(OpOutcome(index, op, files=written))
+
+    result = ApplyResult(outcomes)
+    await batch.conn.execute(
+        "UPDATE dream_runs SET ops_applied = ops_applied || %s::jsonb, "
+        "ops_rejected = ops_rejected || %s::jsonb WHERE id = %s",
+        (
+            json.dumps([o.record() for o in result.applied]),
+            json.dumps([o.record() for o in result.rejected]),
+            dream_run_id,
+        ),
+    )
+    return result
+
+
+async def _check_run(batch: FileBatch, namespace: str, dream_run_id: UUID) -> None:
+    row = await (
+        await batch.conn.execute(
+            "SELECT namespace, status FROM dream_runs WHERE id = %s FOR UPDATE", (dream_run_id,)
+        )
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"no dream run {dream_run_id}")
+    if row[0] != namespace:
+        raise ValueError(f"dream run {dream_run_id} belongs to another namespace")
+    if row[1] != "running":
+        raise ValueError(f"dream run {dream_run_id} is {row[1]}, not running")

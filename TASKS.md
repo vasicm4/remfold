@@ -136,8 +136,14 @@ Known and left for later:
 
 ## Week 3: Dreaming (M3)
 
-- [ ] **T17 Operation schemas + applier:** Pydantic Add, Update, Delete, Split and Merge; validator; one transaction; logs to `dream_runs` · ← T8 · 1d
+- [x] **T17 Operation schemas + applier:** Pydantic Add, Update, Delete, Split and Merge; validator; one transaction; logs to `dream_runs` · ← T8 · 1d
   - Done when a bad op is rejected with no partial write
+  - Notes:
+    - `dream/ops.py` holds the five operation models (discriminated on `op`, unknown fields forbidden, a reason required). `dream/runs.py` is the `dream_runs` store.
+    - `dream/apply.py` `apply_ops` runs every operation in one transaction, each in its own savepoint, and each sees the ones before it. Every change is recorded with `changed_by=dream`, the run ID and the operation's reason. The applied and rejected operations go into `dream_runs.ops_applied` and `ops_rejected` (migration 0003) in the same transaction.
+    - By default a bad operation is rolled back alone and logged with its error, so one hallucinated `old_text` doesn't throw away a night's work. With `strict=True` it rolls back the whole call and raises `OpRejected`, so nothing is written.
+    - Split is refused if any entry of the source file is missing from the parts. Merge trusts the LLM's merged content, because dropping duplicates is the point of a merge.
+    - To make this possible, `FileStore` writes now go through `FileStore.batch(ns)`: one transaction and lock, with the index rebuilt once at the end. The single-call methods are thin wrappers.
 - [ ] **T18 Extract pass:** episodes not yet dreamed plus `memory.md` → findings; versioned prompts in `dream/prompts/` · ← T4, T17 · 1d
   - Done when it returns valid findings on scripted sessions
 - [ ] **T19 Apply pass:** findings → ops with `changed_by=dream` and a reason; sets `dreamed_at` · ← T18 · ½d
