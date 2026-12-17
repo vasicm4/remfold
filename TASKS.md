@@ -80,8 +80,25 @@ Known and left for later:
 
     A step logged before start opens an episode itself, behind a lock, so parallel calls make only one. Blank steps are skipped, and steps over 100,000 characters are cut. Logging failures are warnings unless `strict=True`. A closing `</memory_index>` inside memory text is defused.
   - Known: an episode left open by a crashed agent never reaches dreaming; the T21 worker should close episodes that have been idle too long. Starting a session raises if the database is down, rather than running with no memory.
-- [ ] **T13 MCP server:** FastMCP over stdio and streamable HTTP; namespace from config or env; `memory.md` as an MCP resource or prompt; Claude Code `SessionStart` hook snippet · ← T11, T12 · 1d
+- [x] **T13 MCP server:** FastMCP over stdio and streamable HTTP; namespace from config or env; `memory.md` as an MCP resource or prompt; Claude Code `SessionStart` hook snippet · ← T11, T12 · 1d
   - Done when tools are listed in Claude Code and an add then a search work
+  - Notes: MCP SDK 2.x, where FastMCP is now `MCPServer`. `mcp_server.py` serves one namespace (`REMFOLD_NAMESPACE` or `--namespace`) with:
+    - the five tools, whose signatures are built from the T11 field descriptions (a test checks the schemas match);
+    - a `memory://index` resource and a `memory` prompt;
+    - static server instructions on how to use memory.
+
+    `remfold mcp [--transport stdio|http]` runs it. `sdk/client.py` adds the `Remfold` runtime it is built on: the pool, migrations on connect, the embedding worker, `tools(ns)` and `plugin(ns)`.
+
+    Claude Code hooks (`claude_hooks.py`, snippet in `examples/claude_code/settings.json`):
+    - `remfold hook session-start` adds the memory prompt as `additionalContext`.
+    - `remfold hook session-end` logs the transcript as an episode. It keeps user and assistant text, tool calls and tool results, and skips thinking, subagent, meta and bookkeeping records. Each episode records how many transcript lines it covers, so a resumed session logs only its new lines.
+
+    Hooks use a 5s connect timeout and always exit 0. LiteLLM's stdout banner is turned off, because it would corrupt stdio.
+  - Checked live (Dec 17) against docker-compose and Ollama:
+    - a stdio subprocess found a saved rule by paraphrase;
+    - Claude Code 2.1.352 (`claude -p --mcp-config`, haiku) listed all five tools, saved with `add_memory` (`changed_by=agent`, with the model's reason), and found it with `search_memory`;
+    - with the hooks, it answered from the injected index without calling a tool, and SessionEnd logged the closed episode;
+    - `--transport http` served the tools on `/mcp`.
 - [ ] **T14 SDK client + LangGraph adapter + example** (`examples/langgraph_agent.py`) · ← T11, T12 · 1d
   - Done when the example runs against docker-compose
 - [ ] **T15 OpenAI Agents SDK adapter + Claude Agent SDK adapter + examples** · ← T14 · 1d

@@ -19,6 +19,16 @@ from remfold.core.cache import DiskCache, cache_key
 # Stop LiteLLM fetching its model price list from the internet on import.
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
+
+def _import_litellm() -> Any:
+    import litellm
+
+    # LiteLLM print()s a help banner to stdout on errors, which would corrupt
+    # the MCP stdio protocol.
+    litellm.suppress_debug_info = True
+    return litellm
+
+
 EmbedKind = Literal["document", "query"]
 Message = dict[str, Any]
 
@@ -140,7 +150,7 @@ class LiteLLMEmbedder:
         return [v for v in out if v is not None]
 
     async def _call(self, inputs: list[str]) -> list[list[float]]:
-        import litellm
+        litellm = _import_litellm()
 
         kwargs: dict[str, Any] = {"timeout": self.timeout}
         if self.api_base:
@@ -202,7 +212,7 @@ class LiteLLMChat:
         max_tokens: int | None,
         response_format: type[BaseModel] | None = None,
     ) -> tuple[str, Usage]:
-        import litellm
+        litellm = _import_litellm()
 
         kwargs = self._provider_kwargs()
         if max_tokens is not None:

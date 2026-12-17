@@ -52,6 +52,16 @@ def render_memory_prompt(index: str) -> str:
     return f"{MEMORY_INSTRUCTIONS}\n\n<memory_index>\n{body}\n</memory_index>\n"
 
 
+MAX_STEP_CHARS = 100_000
+
+
+def cap_step(content: str, limit: int = MAX_STEP_CHARS) -> str:
+    """Cut a step's text to `limit` characters, saying how much was left out."""
+    if len(content) <= limit:
+        return content
+    return content[:limit] + f"\n[... {len(content) - limit} more characters not logged]"
+
+
 @dataclass(frozen=True)
 class SessionStart:
     episode_id: UUID
@@ -72,7 +82,7 @@ class MemoryPlugin:
         episodes: EpisodeStore,
         files: FileStore,
         strict: bool = False,
-        max_step_chars: int = 100_000,
+        max_step_chars: int = MAX_STEP_CHARS,
     ) -> None:
         if not namespace or not namespace.strip():
             raise ValueError("namespace must be a non-empty string")
@@ -118,9 +128,7 @@ class MemoryPlugin:
         """Log one step. Blank content is skipped; very long content is cut."""
         if not content or not content.strip():
             return
-        if len(content) > self.max_step_chars:
-            cut = len(content) - self.max_step_chars
-            content = content[: self.max_step_chars] + f"\n[... {cut} more characters not logged]"
+        content = cap_step(content, self.max_step_chars)
         try:
             role = Role(role)
             episode_id = await self._ensure_episode()

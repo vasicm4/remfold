@@ -19,6 +19,35 @@ uv run pytest -m live         # also calls the real models (needs Ollama running
 To run the tests against an existing server instead, set
 `REMFOLD_TEST_DATABASE_URL` (the user needs rights to create databases).
 
+## Use it from Claude Code (MCP)
+
+Start Postgres (`docker compose up -d --wait`), then add the server. It
+creates its tables on first start, and serves one namespace (whose memory),
+from `REMFOLD_NAMESPACE` or `--namespace`:
+
+```bash
+claude mcp add remfold -e REMFOLD_NAMESPACE=$USER -- uvx remfold mcp
+# from a checkout: claude mcp add remfold -- uv --directory /path/to/remfold run remfold mcp
+```
+
+That gives the agent five tools: `search_memory`, `fetch_memory`,
+`add_memory`, `update_memory` and `delete_memory`. It also gives a
+`memory://index` resource and a `memory` prompt. `remfold mcp --transport http`
+serves the same over streamable HTTP on `127.0.0.1:8765/mcp`.
+
+An MCP server only answers tool calls. To load `memory.md` into every
+session and log sessions for search and dreaming, also add the hooks in
+[`examples/claude_code/settings.json`](examples/claude_code/settings.json) to
+`~/.claude/settings.json` or `.claude/settings.json`:
+
+- `remfold hook session-start` adds the usage instructions and the
+  `memory.md` index to the session's context.
+- `remfold hook session-end` logs the transcript as an episode. A resumed
+  session only logs its new lines.
+
+Hooks never block Claude Code: if the database is down they print a warning
+and exit 0.
+
 ## Benchmarks
 
 ```bash

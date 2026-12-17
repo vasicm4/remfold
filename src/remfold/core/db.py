@@ -11,9 +11,12 @@ async def _configure(conn: AsyncConnection) -> None:
 
 
 async def open_pool(
-    database_url: str, *, min_size: int = 1, max_size: int = 10
+    database_url: str, *, min_size: int = 1, max_size: int = 10, connect_timeout: float = 30.0
 ) -> AsyncConnectionPool:
-    """Open a pool on a database that `remfold init` has already set up."""
+    """Open a pool on a database that `remfold init` has already set up.
+
+    Raises `psycopg_pool.PoolTimeout` if no connection is made within `connect_timeout` seconds.
+    """
     pool = AsyncConnectionPool(
         database_url,
         min_size=min_size,
@@ -21,6 +24,11 @@ async def open_pool(
         configure=_configure,
         open=False,
         name="remfold",
+        timeout=connect_timeout,
     )
-    await pool.open(wait=True)
+    try:
+        await pool.open(wait=True, timeout=connect_timeout)
+    except BaseException:
+        await pool.close()
+        raise
     return pool

@@ -13,6 +13,7 @@ classifiers = [
 ]
 dependencies = [
     "litellm>=1.113.5",
+    "mcp>=2.3.0",
     "pgvector>=0.5.1",
     "psycopg[binary,pool]>=3.3.10",
     "pydantic>=2.14.4",

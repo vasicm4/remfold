@@ -28,6 +28,10 @@ class Settings(BaseSettings):
     database_url: str = "postgresql://remfold:remfold@localhost:5432/remfold"
     """Postgres connection string (libpq URL). The database needs the pgvector extension."""
 
+    namespace: str = "default"
+    """Whose memory the MCP server and Claude Code hooks use: one user or agent
+    profile. SDK callers pass a namespace per call instead."""
+
     llm_model: str = "ollama_chat/gemma4"
     """LiteLLM model name used by agents and the benchmark judge."""
 
