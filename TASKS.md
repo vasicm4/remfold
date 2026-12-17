@@ -55,8 +55,10 @@ Known and left for later:
 
 ## Week 2: Derived memory, tools, MCP and SDK (M2)
 
-- [ ] **T8 Virtual file tree:** `core/files.py` CRUD; each write in one transaction bumps `version`, writes `file_versions` (`changed_by`, `reason`) and rebuilds `memory_chunks`; path validation · ← T3, T4 · 1d
+- [x] **T8 Virtual file tree:** `core/files.py` CRUD; each write in one transaction bumps `version`, writes `file_versions` (`changed_by`, `reason`) and rebuilds `memory_chunks`; path validation · ← T3, T4 · 1d
   - Done when version history and chunks are correct after a series of edits
+  - Notes: `FileStore` has `add` (create, or append a line), `update` (old→new text), `delete` (one piece of text, or the whole file), and `write` (replace the whole file, for dreams and users, recording `split`/`merge`/`rollback` when given). `old_text` must match exactly once; surrounding whitespace is forgiven. Writes to one namespace are serialised by an advisory lock, and `expected_version` guards read-modify-write. A write that changes nothing makes no version. A file emptied by an edit is deleted. A deleted path can be created again, and `history(path)` follows it across both rows. A path can't be both a file and a folder. Chunks (`core/chunking.py`) are headings, list items, paragraphs and fenced blocks, with line numbers. A rebuild keeps the embedding of any chunk whose text didn't change.
+  - Known: a write waits if the embedding worker holds a lock on that file's old chunks while it embeds them (one embedding call at most).
 - [ ] **T9 `memory.md` index:** regenerated after every write (paths and one-line summaries) · ← T8 · ½d
   - Done when the index reflects adds and deletes
 - [ ] **T10 Derived search:** hybrid search over `memory_chunks`; `scope` = episodic, derived or all · ← T6, T8 · ½d
