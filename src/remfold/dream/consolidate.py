@@ -16,7 +16,7 @@ from remfold.dream.apply import ApplyResult
 from remfold.dream.context import load_prompt, render_memory
 from remfold.dream.ops import AddOp, MergeOp, Operation, OperationList, SplitOp, UpdateOp
 
-CONSOLIDATE_PROMPT_VERSION = "consolidate_v2"
+CONSOLIDATE_PROMPT_VERSION = "consolidate_v3"
 SPLIT_CHARS = 4_000
 MAX_OPS = 20
 

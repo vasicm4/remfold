@@ -128,7 +128,7 @@ async def test_split_into_a_folder_of_the_same_name(pool: AsyncConnectionPool) -
     assert [f.path for f in await files.list_files(NS)] == ["falcon/a.md", "falcon/b.md"]
 
 
-async def test_split_that_drops_an_entry_is_rejected(pool: AsyncConnectionPool) -> None:
+async def test_split_keeps_an_entry_the_proposal_dropped(pool: AsyncConnectionPool) -> None:
     files, _, run = await setup(pool)
     proposal = ops(
         {
@@ -141,9 +141,17 @@ async def test_split_that_drops_an_entry_is_rejected(pool: AsyncConnectionPool) 
             "reason": "r",
         }
     )
-    with pytest.raises(OpRejected, match="would drop 1 entry.*Deploys on Fridays"):
-        await apply_ops(files, NS, proposal, dream_run_id=run.id, strict=True)
-    assert (await files.read(NS, "projects/falcon.md")).content == FALCON
+    await apply_ops(files, NS, proposal, dream_run_id=run.id, strict=True)
+    # "Deploys on Fridays" is not in either part: it goes, verbatim, to the
+    # part it shares most words with.
+    assert (await files.read(NS, "projects/falcon-ops.md")).content == (
+        "- Deploys sometimes\n- Deploys on Fridays\n"
+    )
+    assert (await files.read(NS, "projects/falcon.md")).content == (
+        "# Falcon\n\n- Tracks metric 1\n"
+    )
+    last = (await files.history(NS, "projects/falcon-ops.md"))[-1]
+    assert last.reason == "r (kept 1 source entry verbatim)"
 
 
 async def test_merge(pool: AsyncConnectionPool) -> None:

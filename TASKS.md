@@ -191,8 +191,20 @@ Known and left for later:
     - `dream`: 67s, 3 operations applied (merge included).
     - All three `inspect` views, `export`, and `rollback --redream`: both files restored, and the session is waiting again.
     - `worker --once`, and the scheduled worker, which stopped cleanly on SIGINT.
-- [ ] **T22 Scripted-session tests:** metric 1 → metric 2, project split, project merge; recorded LLM responses plus live variants · ← T20 · 1d
+- [x] **T22 Scripted-session tests:** metric 1 → metric 2, project split, project merge; recorded LLM responses plus live variants · ← T20 · 1d
   - Done when all three pass after a single dream
+  - Notes:
+    - `tests/test_dream_scenarios.py` runs each scenario as one dream, replayed from gemma4 responses recorded in `tests/fixtures/dream/` (runs in CI), and live with `-m live` and the LLM cache off.
+    - `REMFOLD_RECORD=1` re-records, and only from a live run that passes.
+    - The checks test meaning, not wording:
+      - Metric: p99 is in memory, and no line states p95 without p99.
+      - Split: one file holds Ingest, Kafka and Priya without Superset; another holds Insights, Superset and Tom without Kafka.
+      - Merge: no Kestrel file is left, and the Heron file has the design system, the design team and Q3.
+  - Findings:
+    - Live, the split kept failing. gemma4 proposed the split each time, but it reworded entries, so the applier refused it.
+    - Content words are now compared with stopwords dropped and crude stems. A source entry the parts still don't keep is no longer a reason to reject: it is appended verbatim to the part it shares most words with, and the version reason says so. A split can't lose a fact, and a borderline paraphrase costs a repeated line at worst.
+    - Next, gemma4 copied the whole old file into both parts. consolidate_v3 says each entry goes into exactly one part.
+  - Result (Dec 17): consolidate_v3 passed all three scenarios live twice in a row (about 55s per scenario on CPU), plus 2 of 2 extra split runs. **The week 3 milestone is met.**
 - [ ] **T23 Prompt iteration** on a LoCoMo subset (time-boxed) · ← T7, T21 · ½–1d
   - Done when derived beats episodic-only on the subset, or the gap is written down
 

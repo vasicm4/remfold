@@ -1,12 +1,11 @@
 import json
 
-import pytest
 from psycopg_pool import AsyncConnectionPool
 
 from remfold.core.episodes import EpisodeStore
 from remfold.core.fakes import FakeChat
 from remfold.core.files import ChangedBy, FileStore, Op
-from remfold.dream.apply import OpRejected, apply_ops, parse_ops
+from remfold.dream.apply import apply_ops, parse_ops
 from remfold.dream.pipeline import Dreamer
 from remfold.dream.runs import DreamRunStore
 from tests.dream_sessions import PROJECT_SPLIT, SPLIT_SEED, log_session
@@ -103,12 +102,38 @@ async def test_consolidation_runs_only_when_needed(pool: AsyncConnectionPool) ->
     assert len(chat.calls) == 2 and report.consolidated.outcomes == []
 
 
-async def test_split_may_rename_but_not_drop(pool: AsyncConnectionPool) -> None:
+async def test_a_reworded_split_is_accepted(pool: AsyncConnectionPool) -> None:
     files, runs = FileStore(pool), DreamRunStore(pool)
     await files.add(NS, "projects/atlas.md", SPLIT_SEED, reason="seed")
     run = await runs.start(NS)
-    dropped = json.loads(json.dumps(SPLIT["ops"][0]))
-    dropped["parts"][1]["content"] = "# Atlas Insights\n\n- Led by Tom."  # Superset fact lost
-    with pytest.raises(OpRejected, match="Superset"):
-        await apply_ops(files, NS, parse_ops([dropped]), dream_run_id=run.id, strict=True)
-    await apply_ops(files, NS, parse_ops(SPLIT["ops"]), dream_run_id=run.id, strict=True)
+    # gemma4's actual proposal, which an exact-text check refused: every entry
+    # is there, reworded.
+    ingest = (
+        "# Atlas Ingest\n\n- Atlas Ingest keeps the Kafka to S3 pipeline and is led by Priya.\n"
+        "- Atlas Ingest is part of the user's data platform project, Atlas, which was split "
+        "on 2026-12-17.\n"
+    )
+    insights = (
+        "# Atlas Insights\n\n- Atlas Insights takes the Superset dashboards and is led by Tom.\n"
+        "- Atlas Insights is part of the user's data platform project, Atlas, which was split "
+        "on 2026-12-17.\n"
+    )
+    proposal = {
+        "op": "split",
+        "source": "projects/atlas.md",
+        "parts": [
+            {"path": "projects/atlas-ingest.md", "content": ingest},
+            {"path": "projects/atlas-insights.md", "content": insights},
+        ],
+        "reason": "Atlas was split",
+    }
+    await apply_ops(files, NS, parse_ops([proposal]), dream_run_id=run.id, strict=True)
+    assert (await files.read(NS, "projects/atlas-insights.md")).content == insights
+    # "uses Kafka and lands data in S3" -> "keeps the Kafka to S3 pipeline" keeps
+    # too few of its words to count as kept, so the original line is added back
+    # to the part it belongs to: a repeat at worst, never a lost fact.
+    assert (await files.read(NS, "projects/atlas-ingest.md")).content == (
+        ingest + "- Atlas ingestion uses Kafka and lands data in S3.\n"
+    )
+    reason = (await files.history(NS, "projects/atlas-ingest.md"))[-1].reason
+    assert reason == "Atlas was split (kept 1 source entry verbatim)"

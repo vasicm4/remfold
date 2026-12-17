@@ -86,8 +86,48 @@ def parse_ops(raw: Sequence[dict[str, Any]]) -> list[Operation]:
     return [_OPERATION.validate_python(item) for item in raw]
 
 
-_WORD = re.compile(r"[a-z0-9]{3,}")
+_WORD = re.compile(r"[a-z0-9]+")
 KEPT_WORDS = 0.7
+_STOPWORDS = frozenset(
+    [
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "been",
+        "being",
+        "but",
+        "by",
+        "for",
+        "from",
+        "has",
+        "have",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "of",
+        "on",
+        "or",
+        "that",
+        "the",
+        "their",
+        "them",
+        "they",
+        "this",
+        "to",
+        "was",
+        "were",
+        "which",
+        "who",
+        "will",
+        "with",
+    ]
+)
 
 
 def _entries(content: str) -> list[str]:
@@ -96,17 +136,37 @@ def _entries(content: str) -> list[str]:
 
 
 def _words(text: str) -> set[str]:
-    return set(_WORD.findall(text.lower()))
+    """Content words, crudely stemmed (first five letters: 'ingestion' ~ 'ingest')."""
+    return {
+        w[:5]
+        for w in _WORD.findall(text.lower().replace("'s", ""))
+        if w not in _STOPWORDS and (len(w) > 2 or w.isdigit())
+    }
 
 
 def _is_kept(entry: str, parts: Sequence[str]) -> bool:
     """Whether the parts keep `entry`: verbatim in one part, or with at least 70%
-    of its words across the parts. A split may rename what an entry is about
-    ('Atlas' -> 'Atlas Ingest') or spread one entry over two parts."""
+    of its content words across the parts. A split may reword an entry
+    ('Atlas' -> 'Atlas Ingest') or spread it over two parts."""
     if any(entry in " ".join(part.split()) for part in parts):
         return True
     words = _words(entry)
     return bool(words) and len(words & _words(" ".join(parts))) >= KEPT_WORDS * len(words)
+
+
+def _keep_lost_entries(
+    source: str, parts: list[tuple[str, str]]
+) -> tuple[list[tuple[str, str]], int]:
+    """Append, verbatim, each source entry the parts do not keep to the part it
+    overlaps most, so a split never loses a fact. Returns the parts and how
+    many entries were added back."""
+    contents = [content for _, content in parts]
+    lost = [e for e in _entries(source) if not _is_kept(e, contents)]
+    for entry in lost:
+        words = _words(entry)
+        best = max(range(len(parts)), key=lambda i: len(words & _words(contents[i])))
+        contents[best] = contents[best].rstrip("\n") + "\n" + entry
+    return [(path, c) for (path, _), c in zip(parts, contents, strict=True)], len(lost)
 
 
 class _Applier:
@@ -134,14 +194,12 @@ class _Applier:
     async def _split(self, op: SplitOp) -> list[tuple[str, int]]:
         b, kw = self.batch, self.kw
         source = await b.read(op.source)
-        parts = [(normalize_path(p.path), p.content) for p in op.parts]
-        lost = [e for e in _entries(source.content) if not _is_kept(e, [c for _, c in parts])]
-        if lost:
-            raise MemoryFileError(
-                f"split of {source.path!r} would drop {len(lost)} entr"
-                f"{'y' if len(lost) == 1 else 'ies'}, e.g. {lost[0][:80]!r}; every entry "
-                "must be kept in one of the parts"
-            )
+        parts, restored = _keep_lost_entries(
+            source.content, [(normalize_path(p.path), p.content) for p in op.parts]
+        )
+        reason = op.reason
+        if restored:
+            reason += f" (kept {restored} source entr{'y' if restored == 1 else 'ies'} verbatim)"
         for path, _ in parts:
             if path != source.path and await b.exists(path):
                 raise FileExists(f"split part {path!r} already exists; choose a new path")
@@ -152,7 +210,7 @@ class _Applier:
             f = await b.delete(source.path, reason=f"split: {op.reason}", **kw)
             written.append((f.path, f.version))
         for path, content in parts:
-            f = await b.write(path, content, reason=op.reason, op=Op.SPLIT, **kw)
+            f = await b.write(path, content, reason=reason, op=Op.SPLIT, **kw)
             written.append((f.path, f.version))
         return written
 
