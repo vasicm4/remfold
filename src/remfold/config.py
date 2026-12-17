@@ -28,6 +28,11 @@ class Settings(BaseSettings):
     database_url: str = "postgresql://remfold:remfold@localhost:5432/remfold"
     """Postgres connection string (libpq URL). The database needs the pgvector extension."""
 
+    inline_memory_chars: int = Field(default=2000, ge=0)
+    """Memory files that fit in this many characters (in total) are put in the
+    session prompt in full, below the memory.md index. 0 sends the index alone,
+    as MemCurrent does."""
+
     namespace: str = "default"
     """Whose memory the MCP server and Claude Code hooks use: one user or agent
     profile. SDK callers pass a namespace per call instead."""

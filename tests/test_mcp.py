@@ -77,8 +77,9 @@ async def test_add_then_search_through_mcp(pool: AsyncConnectionPool) -> None:
 
         index = await client.read_resource("memory://index")
         assert "- preferences/coding.md: Never write scripts in /tmp" in index.contents[0].text
-        prompt = await client.get_prompt("memory")
-        assert "<memory_index>" in prompt.messages[0].content.text
+        prompt = (await client.get_prompt("memory")).messages[0].content.text
+        assert "<memory_index>" in prompt
+        assert "## preferences/coding.md\n\n- Never write scripts in /tmp" in prompt
 
         await client.call_tool(
             "update_memory",

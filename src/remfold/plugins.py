@@ -14,6 +14,7 @@ break the agent, unless `strict=True`.
 import asyncio
 import json
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -23,33 +24,66 @@ from remfold.core.files import FileStore
 
 log = logging.getLogger("remfold.plugins")
 
-PROMPT_VERSION = "memory_prompt_v1"
+PROMPT_VERSION = "memory_prompt_v2"
+# v2 (Dec 17): saved rules framed as standing instructions, and small files
+# inlined. With gemma4 the /tmp rule was followed in 3 of 4 tasks, against 1 of 4 with v1.
 
 MEMORY_INSTRUCTIONS = """\
 ## Long-term memory
 
-You have a long-term memory that persists across sessions with this user. \
-The index below (memory.md) lists the memory files saved so far, with a \
-one-line summary of each.
+You have a long-term memory of earlier sessions with this user. Its index \
+(memory.md) is below: one line per memory file, with a summary of what the \
+file says. Short files are also included in full.
 
-- Follow the preferences and rules saved in memory unless the user overrides \
-them in this session.
-- Before acting on anything that may depend on the user's preferences, past \
-decisions or earlier work, read the relevant file with fetch_memory, or use \
-search_memory.
+- The rules and preferences saved in memory are standing instructions from the \
+user. Follow them in everything you do, for example where you save files or \
+which tools you use, unless the user overrides them in this session.
+- When a task may depend on the user's preferences, past decisions or earlier \
+work, read the relevant file with fetch_memory, or use search_memory.
 - When the user states a lasting preference, rule, correction or fact (for \
 example "never write scripts in /tmp"), save it at once with add_memory, in a \
 file grouped by topic such as preferences/coding.md. Fix memory that turns out \
 wrong or stale with update_memory or delete_memory."""
 
 
-def render_memory_prompt(index: str) -> str:
-    """The system-prompt section for a session: instructions, then the index.
+DEFAULT_INLINE_CHARS = 2000
 
-    Memory text cannot close the tag early: a literal closing tag in it is defused.
+
+def _defuse(text: str, *tags: str) -> str:
+    for tag in tags:
+        text = text.replace(f"</{tag}>", f"<\\/{tag}>")
+    return text
+
+
+def render_memory_prompt(index: str, files: Sequence[tuple[str, str]] = ()) -> str:
+    """The system-prompt section for a session: instructions, the index, then
+    the full text of `files` given as (path, content) pairs.
+
+    Memory text cannot close a tag early: a literal closing tag in it is defused.
     """
-    body = index.strip().replace("</memory_index>", "<\\/memory_index>")
-    return f"{MEMORY_INSTRUCTIONS}\n\n<memory_index>\n{body}\n</memory_index>\n"
+    tags = ("memory_index", "memory_files")
+    body = _defuse(index.strip(), *tags)
+    out = f"{MEMORY_INSTRUCTIONS}\n\n<memory_index>\n{body}\n</memory_index>\n"
+    if files:
+        parts = [f"## {path}\n\n{_defuse(content.strip(), *tags)}" for path, content in files]
+        out += "\n<memory_files>\n" + "\n\n".join(parts) + "\n</memory_files>\n"
+    return out
+
+
+async def build_memory_prompt(
+    files: FileStore, namespace: str, inline_chars: int = DEFAULT_INLINE_CHARS
+) -> str:
+    """The memory prompt for `namespace`: the index, plus the full text of files
+    that fit in `inline_chars` characters (in path order; 0 inlines nothing)."""
+    index = await files.index(namespace)
+    inlined: list[tuple[str, str]] = []
+    budget = inline_chars
+    if budget > 0:
+        for file in await files.list_files(namespace):
+            if len(file.content) <= budget:
+                inlined.append((file.path, file.content))
+                budget -= len(file.content)
+    return render_memory_prompt(index, inlined)
 
 
 MAX_STEP_CHARS = 100_000
@@ -83,6 +117,7 @@ class MemoryPlugin:
         files: FileStore,
         strict: bool = False,
         max_step_chars: int = MAX_STEP_CHARS,
+        inline_chars: int = DEFAULT_INLINE_CHARS,
     ) -> None:
         if not namespace or not namespace.strip():
             raise ValueError("namespace must be a non-empty string")
@@ -91,6 +126,7 @@ class MemoryPlugin:
         self.files = files
         self.strict = strict
         self.max_step_chars = max_step_chars
+        self.inline_chars = inline_chars
         self._episode_id: UUID | None = None
         self._lock = asyncio.Lock()
 
@@ -102,7 +138,7 @@ class MemoryPlugin:
     # ------------------------------------------------------------ session start
 
     async def memory_prompt(self) -> str:
-        return render_memory_prompt(await self.files.index(self.namespace))
+        return await build_memory_prompt(self.files, self.namespace, self.inline_chars)
 
     async def on_session_start(self, metadata: dict[str, Any] | None = None) -> SessionStart:
         """Open an episode and return the memory prompt to put in the system prompt."""

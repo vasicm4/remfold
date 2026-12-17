@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from remfold.core.episodes import Role
-from remfold.plugins import cap_step, render_memory_prompt
+from remfold.plugins import cap_step
 
 if TYPE_CHECKING:
     from remfold.sdk.client import Remfold
@@ -143,15 +143,10 @@ async def session_start(namespace: str, payload: dict[str, Any]) -> dict[str, An
     """The SessionStart hook's output: the memory prompt as additional context."""
     memory = await _connect()
     try:
-        index = await memory.files.index(namespace)
+        prompt = await memory.memory_prompt(namespace)
     finally:
         await memory.close()
-    return {
-        "hookSpecificOutput": {
-            "hookEventName": "SessionStart",
-            "additionalContext": render_memory_prompt(index),
-        }
-    }
+    return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": prompt}}
 
 
 def read_transcript(payload: dict[str, Any]) -> list[str] | None:

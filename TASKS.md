@@ -118,10 +118,21 @@ Known and left for later:
     - Claude Agent SDK with haiku did the same ("Per your saved preference, scripts go in `./scratch`").
 
     Episodes from all three harnesses have the same shape (`user, tool_call, tool_result, assistant`).
-- [ ] **T16 E2E "never write to /tmp":** through both the SDK and MCP · ← T13, T14 · ½d
+- [x] **T16 E2E "never write to /tmp":** through both the SDK and MCP · ← T13, T14 · ½d
   - Done when it passes under the live marker
+  - Notes: `tests/test_e2e.py` (`-m live`, needs Ollama). Session 1 states the rule; session 2 is a fresh conversation asked to write a script. Behaviour is checked through a fake `write_file` tool that records the path, not through the wording of the answer. There are three paths:
+    - SDK: the LangGraph adapter with gemma4.
+    - MCP: a real `remfold mcp` stdio subprocess per session, with a gemma4 agent that takes its tools from `list_tools` and its system prompt from the server's `memory` prompt.
+    - Claude Code: opt-in with `REMFOLD_E2E_CLAUDE=1`, because it uses the account. It runs `claude -p` with the MCP server and the SessionStart hook.
+
+    Each path also asserts that session 1 really saved the rule.
+  - Finding, fixed here: with prompt v1 the MCP path failed, because gemma4 saved the rule and saw it in the index but wrote to `./scripts/`. Measured on four tasks with gemma4, the /tmp rule was followed in 1 of 4 with v1, 2 of 4 with v2 wording (saved rules are standing instructions from the user), and 3 of 4 with v2 plus inlined short files. So the session prompt is now v2 (`PROMPT_VERSION = memory_prompt_v2`). Files fitting in `REMFOLD_INLINE_MEMORY_CHARS` (default 2000, in path order) are included in full under the index, in every place that builds it (plugin, MCP `memory` prompt, SessionStart hook). Set it to 0 for MemCurrent's index-only behaviour; T24 should run both.
+  - Result (Dec 17): SDK and MCP passed twice in a row (about 90s each run on CPU); Claude Code (haiku) passed.
+  - Known: a `coroutine 'ollama_aembeddings' was never awaited` warning can appear when an MCP server exits mid-embedding. LiteLLM runs the call in an executor and the worker is cancelled; the row stays queued and is embedded on the next start.
 
 **M2:** a usable library with episodic memory and tools, even if dreaming slips.
+
+**M2:** ✅ Met on Dec 17: memory saved in session 1 is followed in session 2 through the SDK (LangGraph, OpenAI Agents, Claude Agent SDK) and through MCP (a generic MCP client and Claude Code).
 
 ## Week 3: Dreaming (M3)
 

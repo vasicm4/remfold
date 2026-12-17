@@ -23,7 +23,6 @@ from mcp_types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from remfold import __version__
-from remfold.plugins import render_memory_prompt
 from remfold.sdk.client import Remfold
 from remfold.tools import (
     AddMemoryArgs,
@@ -178,10 +177,13 @@ def build_server(namespace: str, connect: ConnectFn) -> MCPServer:
     @server.prompt(
         name="memory",
         title="Load long-term memory",
-        description="Usage instructions plus the memory.md index, to start a session with.",
+        description="Usage instructions, the memory.md index and short memory files in full, "
+        "to start a session with.",
     )
     async def memory_prompt() -> str:
-        return render_memory_prompt(await _index())
+        if state.memory is None:
+            raise ToolError("memory is not connected yet")
+        return await state.memory.memory_prompt(namespace)
 
     return server
 
