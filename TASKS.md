@@ -144,8 +144,17 @@ Known and left for later:
     - By default a bad operation is rolled back alone and logged with its error, so one hallucinated `old_text` doesn't throw away a night's work. With `strict=True` it rolls back the whole call and raises `OpRejected`, so nothing is written.
     - Split is refused if any entry of the source file is missing from the parts. Merge trusts the LLM's merged content, because dropping duplicates is the point of a merge.
     - To make this possible, `FileStore` writes now go through `FileStore.batch(ns)`: one transaction and lock, with the index rebuilt once at the end. The single-call methods are thin wrappers.
-- [ ] **T18 Extract pass:** episodes not yet dreamed plus `memory.md` → findings; versioned prompts in `dream/prompts/` · ← T4, T17 · 1d
+- [x] **T18 Extract pass:** episodes not yet dreamed plus `memory.md` → findings; versioned prompts in `dream/prompts/` · ← T4, T17 · 1d
   - Done when it returns valid findings on scripted sessions
+  - Notes:
+    - `dream/extract.py` makes one structured call per batch of sessions. It returns `Finding(kind, statement, file, replaces, evidence)`; `replaces` quotes the memory text a correction supersedes.
+    - The prompt lives in `dream/prompts/extract_v1.md`.
+    - `dream/context.py` renders what the model sees:
+      - Memory files are shown in full up to `REMFOLD_DREAM_MEMORY_CHARS` (20k), then by path and summary. The model gets more than `memory.md` because, with only the index's one-line summaries, it can't tell whether a fact is already saved.
+      - Sessions are shown with their UTC date, so relative dates can be resolved. Steps are capped (tool results at 600 characters). A session over `REMFOLD_DREAM_MAX_INPUT_CHARS` (30k) is cut into parts at step boundaries, and parts are batched in order.
+    - `EpisodeStore.undreamed(ns)` lists closed, undreamed episodes, oldest first.
+  - Finding: Ollama's default context is 4096 tokens, and a longer prompt fails rather than being truncated. New setting `REMFOLD_OLLAMA_NUM_CTX`, default 16384, is passed by LiteLLM chat calls. On this CPU a 19k-token prompt took 3m22s.
+  - Live (gemma4): on the metric session it returned one correction for `projects/falcon.md`, quoting the replaced line exactly, in 29s.
 - [ ] **T19 Apply pass:** findings → ops with `changed_by=dream` and a reason; sets `dreamed_at` · ← T18 · ½d
   - Done when episodes are marked and versions carry reasons
 - [ ] **T20 Consolidate pass:** split, merge, resolve contradictions, rebuild `memory.md` · ← T19 · 1d

@@ -1,0 +1,101 @@
+"""What the dream model sees: memory files and session transcripts as text.
+
+Sessions are cut into units that fit the input budget, at step boundaries,
+so a long session is dreamed in parts rather than truncated.
+"""
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC
+from importlib.resources import files as package_files
+from uuid import UUID
+
+from remfold.core.episodes import Role, Transcript
+from remfold.core.files import MemoryFile
+
+# Per-step caps: tool output is mostly noise for memory, so it gets less room.
+STEP_CHARS = 2_000
+TOOL_RESULT_CHARS = 600
+
+
+def load_prompt(name: str) -> str:
+    """A versioned prompt from `remfold/dream/prompts/`, e.g. 'extract_v1'."""
+    return (package_files("remfold.dream") / "prompts" / f"{name}.md").read_text("utf-8")
+
+
+def _cap(text: str, limit: int) -> str:
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f" [... {len(text) - limit} more characters]"
+
+
+def render_memory(files: Sequence[MemoryFile], budget: int) -> str:
+    """Memory files in path order: in full while they fit `budget`, then by
+    path and summary only. Paths are shown exactly as operations must use them."""
+    if not files:
+        return "(memory is empty)"
+    full: list[str] = []
+    listed: list[str] = []
+    for f in files:
+        if len(f.content) <= budget:
+            full.append(f"=== {f.path} ===\n{f.content.rstrip()}")
+            budget -= len(f.content)
+        else:
+            listed.append(f"- {f.path}: {f.summary}")
+    out = "\n\n".join(full)
+    if listed:
+        out += (
+            "\n\nOther files (too long to show here; you may append to them but not "
+            "edit their text):\n" + "\n".join(listed)
+        )
+    return out.strip()
+
+
+def render_step(role: Role, content: str) -> str:
+    limit = TOOL_RESULT_CHARS if role is Role.TOOL_RESULT else STEP_CHARS
+    return f"{role.value}: {_cap(content, limit)}"
+
+
+@dataclass(frozen=True)
+class SessionUnit:
+    """A session, or a part of a long one, rendered for the dream model."""
+
+    episode_id: UUID
+    text: str
+
+
+def session_units(transcript: Transcript, budget: int) -> list[SessionUnit]:
+    """Render a session as one unit, or several when it exceeds `budget` characters."""
+    ep = transcript.episode
+    started = ep.started_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    lines = [render_step(s.role, s.content) for s in transcript.steps if s.role is not Role.SYSTEM]
+    parts: list[list[str]] = [[]]
+    size = 0
+    for line in lines:
+        if parts[-1] and size + len(line) + 1 > budget - 200:  # room for the header
+            parts.append([])
+            size = 0
+        parts[-1].append(line)
+        size += len(line) + 1
+    units = []
+    for i, part in enumerate(parts, 1):
+        label = f" (part {i} of {len(parts)})" if len(parts) > 1 else ""
+        header = f"### Session {ep.id}{label}, {started}"
+        units.append(SessionUnit(ep.id, header + "\n" + "\n".join(part or ["(no steps)"])))
+    return units
+
+
+def batch_units(units: Sequence[SessionUnit], budget: int) -> list[list[SessionUnit]]:
+    """Group units in order into batches of at most `budget` characters (one
+    oversized unit still forms its own batch)."""
+    batches: list[list[SessionUnit]] = []
+    size = 0
+    for unit in units:
+        if batches and size + len(unit.text) + 2 <= budget:
+            batches[-1].append(unit)
+            size += len(unit.text) + 2
+        else:
+            batches.append([unit])
+            size = len(unit.text)
+    return batches

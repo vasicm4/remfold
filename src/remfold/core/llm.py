@@ -189,12 +189,14 @@ class LiteLLMChat:
         api_base: str | None = None,
         cache: DiskCache | None = None,
         ollama_think: bool = False,
+        ollama_num_ctx: int | None = None,
         timeout: float = 600,
     ) -> None:
         self.model = model
         self.api_base = api_base
         self.cache = cache
         self.ollama_think = ollama_think
+        self.ollama_num_ctx = ollama_num_ctx
         self.timeout = timeout
 
     def _provider_kwargs(self) -> dict[str, Any]:
@@ -203,6 +205,8 @@ class LiteLLMChat:
             kwargs["api_base"] = self.api_base
         if self.model.startswith("ollama"):
             kwargs["think"] = self.ollama_think
+            if self.ollama_num_ctx:
+                kwargs["num_ctx"] = self.ollama_num_ctx
         return kwargs
 
     async def _complete(
@@ -327,5 +331,6 @@ def get_chat_model(
         api_base=s.llm_api_base,
         cache=_cache(s),
         ollama_think=s.ollama_think,
+        ollama_num_ctx=s.ollama_num_ctx,
         timeout=s.llm_timeout,
     )

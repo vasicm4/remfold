@@ -58,6 +58,11 @@ class Settings(BaseSettings):
     """Let Ollama thinking models (such as gemma4) reason before answering.
     Off by default: with it on, structured calls are several times slower."""
 
+    ollama_num_ctx: int | None = Field(default=16384, gt=0)
+    """Context window (tokens) requested from Ollama for chat calls. Ollama's
+    own default (4096) is too small for dreaming: longer prompts fail. None
+    keeps the server's default."""
+
     cache_dir: Path | None = Field(default_factory=default_cache_dir)
     """Where LLM and embedding responses are cached on disk. Set it empty
     (REMFOLD_CACHE_DIR=) to turn caching off. Embeddings are always cached;
@@ -72,6 +77,15 @@ class Settings(BaseSettings):
 
     dream_interval_hours: float = Field(default=6.0, gt=0)
     """How often the scheduled worker dreams."""
+
+    dream_max_input_chars: int = Field(default=30_000, ge=2_000)
+    """Most characters of session transcript sent to the dream model in one
+    call; more sessions are dreamed in several calls. Keep it well inside the
+    model's context window (about 3.5 characters per token)."""
+
+    dream_memory_chars: int = Field(default=20_000, ge=0)
+    """Most characters of existing memory files shown to the dream model in
+    full; files past it are listed by path and summary only."""
 
     @field_validator("cache_dir", mode="before")
     @classmethod

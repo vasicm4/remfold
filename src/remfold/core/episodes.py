@@ -188,6 +188,18 @@ class EpisodeStore:
             episode = await cur.fetchone()
         return episode or await self.get_episode(episode_id)
 
+    async def undreamed(self, namespace: str, limit: int = 100) -> list[Episode]:
+        """Closed episodes not yet dreamed, oldest first."""
+        async with self.pool.connection() as conn:
+            cur = conn.cursor(row_factory=class_row(Episode))
+            await cur.execute(
+                f"SELECT {_EPISODE_COLS} FROM episodes WHERE namespace = %s "
+                "AND ended_at IS NOT NULL AND dreamed_at IS NULL "
+                "ORDER BY ended_at, id LIMIT %s",
+                (namespace, limit),
+            )
+            return await cur.fetchall()
+
     async def get_episode(self, episode_id: UUID) -> Episode:
         async with self.pool.connection() as conn:
             cur = conn.cursor(row_factory=class_row(Episode))
