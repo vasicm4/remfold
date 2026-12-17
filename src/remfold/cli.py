@@ -1,4 +1,7 @@
-"""Command-line entry point: remfold init | mcp | hook (dream, inspect and export come later)."""
+"""Command-line entry point:
+
+remfold init | mcp | hook | dream | worker | inspect | rollback | export
+"""
 
 import argparse
 import sys
@@ -29,7 +32,60 @@ def build_parser() -> argparse.ArgumentParser:
     hook.add_argument("event", choices=("session-start", "session-end"))
     hook.add_argument("--namespace", help="whose memory; overrides REMFOLD_NAMESPACE")
     hook.set_defaults(func=_cmd_hook)
+
+    dream = sub.add_parser("dream", help="dream now: fold new sessions into memory")
+    _ns_arg(dream)
+    dream.add_argument("--all", action="store_true", help="every namespace with new sessions")
+    group = dream.add_mutually_exclusive_group()
+    group.add_argument(
+        "--consolidate",
+        dest="consolidate",
+        action="store_true",
+        default=None,
+        help="always run the consolidate pass (even with no new sessions)",
+    )
+    group.add_argument(
+        "--no-consolidate",
+        dest="consolidate",
+        action="store_false",
+        help="skip the consolidate pass",
+    )
+    dream.set_defaults(func=_cmd_dream)
+
+    worker = sub.add_parser("worker", help="dream on a schedule (and close idle sessions)")
+    worker.add_argument(
+        "--interval-hours", type=float, help="overrides REMFOLD_DREAM_INTERVAL_HOURS"
+    )
+    worker.add_argument("--once", action="store_true", help="one tick, then exit")
+    worker.set_defaults(func=_cmd_worker)
+
+    inspect = sub.add_parser("inspect", help="show memory, a file's history, or a dream")
+    _ns_arg(inspect)
+    inspect.add_argument("path", nargs="?", help="a memory file: its text and history")
+    inspect.add_argument("--dream", metavar="ID", help="one dream: its operations and reasons")
+    inspect.set_defaults(func=_cmd_inspect)
+
+    rollback = sub.add_parser("rollback", help="undo a dream")
+    _ns_arg(rollback)
+    rollback.add_argument("--dream", metavar="ID", required=True)
+    rollback.add_argument(
+        "--force", action="store_true", help="also overwrite changes made after the dream"
+    )
+    rollback.add_argument(
+        "--redream", action="store_true", help="let the next dream take its sessions again"
+    )
+    rollback.set_defaults(func=_cmd_rollback)
+
+    export = sub.add_parser("export", help="write memory out as markdown files")
+    _ns_arg(export)
+    export.add_argument("--out", help="directory (default: ./remfold-export/<namespace>)")
+    export.add_argument("--force", action="store_true", help="write into a non-empty directory")
+    export.set_defaults(func=_cmd_export)
     return parser
+
+
+def _ns_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--namespace", help="whose memory; overrides REMFOLD_NAMESPACE")
 
 
 def _namespace(args: argparse.Namespace) -> str:
@@ -53,6 +109,211 @@ def _cmd_hook(args: argparse.Namespace) -> int:
     from remfold.claude_hooks import run_hook
 
     return run_hook(args.event, _namespace(args), sys.stdin.read())
+
+
+def _fail(command: str, message: object) -> int:
+    print(f"remfold {command}: {message}", file=sys.stderr)
+    return 1
+
+
+async def _connect(run_worker: bool = False, init_schema: bool = False):  # noqa: ANN202
+    from remfold.sdk.client import Remfold
+
+    return await Remfold.connect(init_schema=init_schema, run_worker=run_worker, connect_timeout=10)
+
+
+def _run(command: str, coro) -> int:  # noqa: ANN001
+    """Run a command's coroutine, turning expected failures into one line on stderr."""
+    import asyncio
+
+    import psycopg
+
+    from remfold.core.files import MemoryFileError
+    from remfold.dream.rollback import RollbackConflict
+    from remfold.dream.runs import DreamRunNotFound
+    from remfold.export import ExportError
+
+    try:
+        return asyncio.run(coro)
+    except psycopg.OperationalError as exc:
+        return _fail(command, f"cannot connect to the database: {exc}")
+    except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn):
+        return _fail(command, "the database schema is missing or out of date; run `remfold init`")
+    except (DreamRunNotFound, RollbackConflict, ExportError, MemoryFileError, ValueError) as exc:
+        return _fail(command, exc)
+    except KeyboardInterrupt:
+        return 130
+
+
+def _uuid(value: str):  # noqa: ANN202
+    from uuid import UUID
+
+    try:
+        return UUID(value)
+    except ValueError:
+        raise ValueError(f"not a dream ID: {value!r}") from None
+
+
+def _cmd_dream(args: argparse.Namespace) -> int:
+    async def go() -> int:
+        from remfold.inspect import report_summary
+
+        memory = await _connect(run_worker=True)
+        try:
+            namespaces = (
+                await memory.episodes.undreamed_namespaces() if args.all else [_namespace(args)]
+            )
+            if not namespaces:
+                print("No namespace has sessions waiting for a dream.")
+            failed = False
+            for ns in namespaces:
+                report = await memory.dream(ns, consolidate=args.consolidate)
+                print(report_summary(report))
+                failed |= bool(report.run and report.run.status == "failed")
+            await memory.flush(max_wait=120)  # embed the new memory lines before exiting
+            return 1 if failed else 0
+        finally:
+            await memory.close()
+
+    return _run("dream", go())
+
+
+def _cmd_worker(args: argparse.Namespace) -> int:
+    import logging
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
+    for noisy in ("LiteLLM", "httpx", "apscheduler.executors.default"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    async def go() -> int:
+        import asyncio
+        import signal
+        from datetime import UTC, datetime, timedelta
+
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+        from remfold.dream.worker import dream_once
+        from remfold.inspect import report_summary
+
+        log = logging.getLogger("remfold.worker")
+        memory = await _connect(run_worker=True, init_schema=True)
+        s = memory.settings
+        dreamer = memory.dreamer()
+        idle = timedelta(hours=s.episode_idle_hours)
+
+        async def tick() -> None:
+            result = await dream_once(
+                dreamer,
+                memory.episodes,
+                idle=idle,
+                on_report=lambda r: log.info("%s", report_summary(r)),
+            )
+            if not result.reports and not result.errors:
+                log.info("no sessions waiting")
+
+        try:
+            if args.once:
+                await tick()
+                await memory.flush(max_wait=120)
+                return 0
+            hours = args.interval_hours or s.dream_interval_hours
+            scheduler = AsyncIOScheduler()
+            scheduler.add_job(
+                tick,
+                "interval",
+                hours=hours,
+                next_run_time=datetime.now(UTC),
+                max_instances=1,
+                coalesce=True,
+            )
+            stop = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                loop.add_signal_handler(sig, stop.set)
+            scheduler.start()
+            log.info("dreaming every %sh with %s; Ctrl-C to stop", hours, dreamer.chat.model)
+            await stop.wait()
+            scheduler.shutdown(wait=False)
+            return 0
+        finally:
+            await memory.close()
+
+    return _run("worker", go())
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    async def go() -> int:
+        from remfold.dream.runs import DreamRunStore
+        from remfold.inspect import dream_view, file_view, overview
+
+        memory = await _connect()
+        try:
+            runs = DreamRunStore(memory.pool)
+            ns = _namespace(args)
+            if args.dream:
+                run = await runs.get(_uuid(args.dream))
+                print(dream_view(run))
+            elif args.path:
+                print(await file_view(memory.files, ns, args.path))
+            else:
+                print(await overview(memory.files, memory.episodes, runs, ns))
+            return 0
+        finally:
+            await memory.close()
+
+    return _run("inspect", go())
+
+
+def _cmd_rollback(args: argparse.Namespace) -> int:
+    async def go() -> int:
+        from remfold.dream.rollback import rollback_dream
+
+        memory = await _connect(run_worker=True)
+        try:
+            result = await rollback_dream(
+                memory.files,
+                _namespace(args),
+                _uuid(args.dream),
+                force=args.force,
+                redream=args.redream,
+            )
+            print(f"Rolled back dream {args.dream}:")
+            for path in result.restored:
+                print(f"  restored {path}")
+            for path in result.removed:
+                print(f"  removed  {path} (created by the dream)")
+            if args.redream:
+                print(f"  {result.episodes_reopened} session(s) will be dreamed again")
+            await memory.flush(max_wait=120)
+            return 0
+        finally:
+            await memory.close()
+
+    return _run("rollback", go())
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from remfold.export import memory_items, write_tree
+
+    ns = _namespace(args)
+    out = Path(args.out) if args.out else Path("remfold-export") / ns
+
+    async def go() -> list[tuple[str, str]]:
+        memory = await _connect()
+        try:
+            return await memory_items(memory.files, ns)
+        finally:
+            await memory.close()
+
+    async def run() -> int:
+        items = await go()
+        count = write_tree(items, out, force=args.force)
+        print(f"Wrote {count} file(s) to {out}")
+        return 0
+
+    return _run("export", run())
 
 
 def _cmd_init(args: argparse.Namespace) -> int:

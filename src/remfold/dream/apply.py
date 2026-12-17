@@ -51,6 +51,7 @@ class OpRejected(Exception):
 class OpOutcome:
     index: int
     op: Operation
+    stage: str = "apply"
     files: list[tuple[str, int]] = field(default_factory=list)  # (path, version) written
     error: str | None = None
 
@@ -59,7 +60,7 @@ class OpOutcome:
         return self.error is None
 
     def record(self) -> dict[str, Any]:
-        out = {"index": self.index, **self.op.model_dump(mode="json")}
+        out = {"stage": self.stage, "index": self.index, **self.op.model_dump(mode="json")}
         if self.applied:
             out["files"] = [{"path": p, "version": v} for p, v in self.files]
         else:
@@ -182,12 +183,20 @@ async def apply_ops(
     dream_run_id: UUID,
     strict: bool = False,
     batch: FileBatch | None = None,
+    stage: str = "apply",
 ) -> ApplyResult:
-    """Apply `ops` for a dream run. Pass `batch` to share the caller's transaction."""
+    """Apply `ops` for a dream run. Pass `batch` to share the caller's transaction.
+    `stage` labels the operations in the run's log ('apply', 'consolidate')."""
     if batch is None:
         async with files.batch(namespace) as own:
             return await apply_ops(
-                files, namespace, ops, dream_run_id=dream_run_id, strict=strict, batch=own
+                files,
+                namespace,
+                ops,
+                dream_run_id=dream_run_id,
+                strict=strict,
+                batch=own,
+                stage=stage,
             )
     if batch.namespace != namespace:
         raise ValueError("the batch belongs to another namespace")
@@ -202,9 +211,9 @@ async def apply_ops(
         except (MemoryFileError, ValueError) as exc:
             if strict:
                 raise OpRejected(index, op, str(exc)) from exc
-            outcomes.append(OpOutcome(index, op, error=str(exc)))
+            outcomes.append(OpOutcome(index, op, stage, error=str(exc)))
             continue
-        outcomes.append(OpOutcome(index, op, files=written))
+        outcomes.append(OpOutcome(index, op, stage, files=written))
 
     result = ApplyResult(outcomes)
     await batch.conn.execute(

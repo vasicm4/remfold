@@ -74,6 +74,28 @@ session and log sessions for search and dreaming, also add the hooks in
 Hooks never block Claude Code: if the database is down they print a warning
 and exit 0.
 
+## Dreaming
+
+Dreaming folds finished sessions into the memory files, offline. A dream has three passes:
+
+1. **Extract:** the dream model reads the new sessions and the current memory, and lists what is worth keeping and where.
+2. **Apply:** the findings are written as new file versions, each with a reason.
+3. **Consolidate:** splits, merges, and resolves contradictions and duplicates across files.
+
+Every change is checked before it is written and is versioned, so a bad dream can be undone.
+
+```bash
+remfold dream                       # dream now, for REMFOLD_NAMESPACE (or --namespace, --all)
+remfold worker                      # dream every REMFOLD_DREAM_INTERVAL_HOURS (default 6)
+remfold inspect                     # files, sessions waiting, recent dreams
+remfold inspect projects/falcon.md  # a file and its history: who changed what, and why
+remfold inspect --dream <id>        # what a dream did, including the changes it refused
+remfold rollback --dream <id>       # undo it (--redream to dream its sessions again)
+remfold export --out ./memory       # the memory as plain markdown files
+```
+
+The worker also closes sessions idle for `REMFOLD_EPISODE_IDLE_HOURS` (default 12), so a crashed agent's session still gets dreamed. From Python, call `await memory.dream("alice")`.
+
 ## Benchmarks
 
 ```bash

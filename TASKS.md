@@ -180,8 +180,17 @@ Known and left for later:
     - consolidate_v2 checks in a fixed order (split, merge, contradiction, duplicate) and has two worked examples, on different project names than the tests. With it, both the split (Atlas into `atlas-ingest.md` and `atlas-insights.md`, every fact kept) and the merge (Kestrel into `heron.md`) happened. Each dream took 40–60s.
     - The extract pass used `replaces` to quote several entries at once, and collapsed three Atlas facts into one sentence. So extract_v2 and write_rules_v2 allow only a single-line `replaces`; longer ones become adds, and consolidate restructures under the applier's checks.
     - Left for T23: consolidate re-proposes updates already applied (rejected harmlessly), and merged files keep some redundancy.
-- [ ] **T21 CLI + worker:** `remfold dream`, APScheduler worker (6h default), `inspect`, `rollback --dream <id>`, `export` · ← T20 · 1d
+- [x] **T21 CLI + worker:** `remfold dream`, APScheduler worker (6h default), `inspect`, `rollback --dream <id>`, `export` · ← T20 · 1d
   - Done when all commands work against docker-compose
+  - Notes:
+    - New commands: `remfold dream [--all] [--consolidate|--no-consolidate]`, `worker [--interval-hours] [--once]`, `inspect [PATH | --dream ID]`, `rollback --dream ID [--force] [--redream]` and `export [--out] [--force]`. They are thin wrappers over library code: `Remfold.dream()`/`.dreamer()`, `dream/worker.py`, `dream/rollback.py`, `export.py` and `inspect.py`.
+    - Worker: an APScheduler 3 interval job (`max_instances=1`, `coalesce`; the first tick runs at start). Each tick closes sessions idle for `REMFOLD_EPISODE_IDLE_HOURS` (default 12), which fixes the T12 open item about crashed agents. It then dreams every namespace with sessions waiting, and a failure in one namespace doesn't stop the others.
+    - Rollback restores every file the dream touched, in one transaction, as new versions with `changed_by=user`, `op=rollback` and the reason "rollback of dream ID". Files the dream created are removed. The run is marked `rolled_back`. If a file changed after the dream, the whole rollback is refused unless `--force`.
+    - Dream logs now label each operation with its pass (`apply` or `consolidate`).
+  - Checked against docker-compose with gemma4 on the merge scenario:
+    - `dream`: 67s, 3 operations applied (merge included).
+    - All three `inspect` views, `export`, and `rollback --redream`: both files restored, and the session is waiting again.
+    - `worker --once`, and the scheduled worker, which stopped cleanly on SIGINT.
 - [ ] **T22 Scripted-session tests:** metric 1 → metric 2, project split, project merge; recorded LLM responses plus live variants · ← T20 · 1d
   - Done when all three pass after a single dream
 - [ ] **T23 Prompt iteration** on a LoCoMo subset (time-boxed) · ← T7, T21 · ½–1d

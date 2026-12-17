@@ -78,6 +78,10 @@ class Settings(BaseSettings):
     dream_interval_hours: float = Field(default=6.0, gt=0)
     """How often the scheduled worker dreams."""
 
+    episode_idle_hours: float = Field(default=12.0, gt=0)
+    """The worker closes sessions with no new step for this long (an agent that
+    crashed or never ended its session), so they can be dreamed."""
+
     dream_max_input_chars: int = Field(default=30_000, ge=2_000)
     """Most characters of session transcript sent to the dream model in one
     call; more sessions are dreamed in several calls. Keep it well inside the

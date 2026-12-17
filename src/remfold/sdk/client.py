@@ -21,9 +21,10 @@ from remfold.core.db import open_pool
 from remfold.core.embed_queue import EmbeddingWorker
 from remfold.core.episodes import EpisodeStore
 from remfold.core.files import ChangedBy, FileStore
-from remfold.core.llm import Embedder, LLMError, get_embedder
+from remfold.core.llm import ChatModel, Embedder, LLMError, get_chat_model, get_embedder
 from remfold.core.migrate import migrate
 from remfold.core.search import Searcher
+from remfold.dream.pipeline import Dreamer, DreamReport
 from remfold.plugins import DEFAULT_INLINE_CHARS, MemoryPlugin, build_memory_prompt
 from remfold.tools import MemoryTools
 
@@ -39,8 +40,10 @@ class Remfold:
         run_worker: bool = True,
         owns_pool: bool = False,
         inline_chars: int = DEFAULT_INLINE_CHARS,
+        settings: Settings | None = None,
     ) -> None:
         """Wrap an open pool. Most callers want `Remfold.connect()` instead."""
+        self.settings = settings or get_settings()
         self.pool = pool
         self.inline_chars = inline_chars
         self.embedder = embedder
@@ -79,7 +82,12 @@ class Remfold:
                 log.info("applied migrations: %s", ", ".join(applied))
         pool = await open_pool(url, connect_timeout=connect_timeout)
         return cls(
-            pool, emb, run_worker=run_worker, owns_pool=True, inline_chars=s.inline_memory_chars
+            pool,
+            emb,
+            run_worker=run_worker,
+            owns_pool=True,
+            inline_chars=s.inline_memory_chars,
+            settings=s,
         )
 
     def tools(
@@ -102,6 +110,24 @@ class Remfold:
     async def memory_prompt(self, namespace: str) -> str:
         """Instructions, the memory.md index and short files in full, for a system prompt."""
         return await build_memory_prompt(self.files, namespace, self.inline_chars)
+
+    def dreamer(self, chat: ChatModel | None = None) -> Dreamer:
+        """A Dreamer on this runtime, with the dream model and limits from settings."""
+        s = self.settings
+        return Dreamer(
+            self.pool,
+            chat or get_chat_model(s, role="dream"),
+            files=self.files,
+            episodes=self.episodes,
+            max_input_chars=s.dream_max_input_chars,
+            memory_chars=s.dream_memory_chars,
+        )
+
+    async def dream(
+        self, namespace: str, *, consolidate: bool | None = None, chat: ChatModel | None = None
+    ) -> DreamReport:
+        """Dream now: fold the sessions not yet dreamed into `namespace`'s memory."""
+        return await self.dreamer(chat).dream(namespace, consolidate=consolidate)
 
     async def flush(self, max_wait: float | None = 60.0) -> bool:
         """Embed everything waiting, so it can be found by meaning straight away.

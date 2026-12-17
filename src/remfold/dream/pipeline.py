@@ -170,5 +170,5 @@ class Dreamer:
         )
         await self.runs.add_usage(run_id, proposal.usage.tokens_in, proposal.usage.tokens_out)
         report.consolidated = await apply_ops(
-            self.files, report.namespace, proposal.ops, dream_run_id=run_id
+            self.files, report.namespace, proposal.ops, dream_run_id=run_id, stage="consolidate"
         )

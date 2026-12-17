@@ -8,7 +8,7 @@ logged just before a crash are embedded on the next start.
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any
 from uuid import UUID
@@ -187,6 +187,44 @@ class EpisodeStore:
             )
             episode = await cur.fetchone()
         return episode or await self.get_episode(episode_id)
+
+    async def close_idle(self, idle: timedelta, namespace: str | None = None) -> list[UUID]:
+        """Close episodes with no step for `idle` (agents that crashed or never
+        ended their session), so dreaming can pick them up. Each ends at its
+        last step. Returns the IDs closed."""
+        async with self.pool.connection() as conn:
+            rows = await (
+                await conn.execute(
+                    """
+                    WITH idle AS (
+                        SELECT e.id, coalesce(max(s.created_at), e.started_at) AS last_at
+                        FROM episodes e LEFT JOIN steps s ON s.episode_id = e.id
+                        WHERE e.ended_at IS NULL
+                          AND (%(ns)s::text IS NULL OR e.namespace = %(ns)s::text)
+                        GROUP BY e.id
+                        HAVING coalesce(max(s.created_at), e.started_at) < now() - %(idle)s
+                    )
+                    UPDATE episodes e
+                    SET ended_at = greatest(idle.last_at, e.started_at),
+                        metadata = e.metadata || '{"closed_by": "idle timeout"}'::jsonb
+                    FROM idle WHERE e.id = idle.id AND e.ended_at IS NULL
+                    RETURNING e.id
+                    """,
+                    {"ns": namespace, "idle": idle},
+                )
+            ).fetchall()
+        return [r[0] for r in rows]
+
+    async def undreamed_namespaces(self) -> list[str]:
+        """Namespaces with closed episodes waiting for a dream."""
+        async with self.pool.connection() as conn:
+            rows = await (
+                await conn.execute(
+                    "SELECT DISTINCT namespace FROM episodes "
+                    "WHERE ended_at IS NOT NULL AND dreamed_at IS NULL ORDER BY namespace"
+                )
+            ).fetchall()
+        return [r[0] for r in rows]
 
     async def undreamed(self, namespace: str, limit: int = 100) -> list[Episode]:
         """Closed episodes not yet dreamed, oldest first."""
