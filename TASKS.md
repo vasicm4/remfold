@@ -63,8 +63,10 @@ Known and left for later:
   - Done when the index reflects adds and deletes
   - Notes: `core/index.py`. Migration `0002` adds `memory_files.summary`, which each write computes from the file ("Title: first entry (+N more)", at most 160 characters). The index is then rebuilt from paths and summaries alone, in the same transaction and under the same lock as the write. `memory.md` is a row of its own: `read` and `FileStore.index()` return it, but it can't be written, has no history and no chunks (so it is never a search hit), and is left out of `list_files`. Its text has no timestamp and only changes when a path or summary does, so prompt caches stay warm.
   - Known: the index lists every file, so it grows with the namespace; consolidation (T20) should keep the file count sensible. The summary is a heuristic; dreaming can write better ones later.
-- [ ] **T10 Derived search:** hybrid search over `memory_chunks`; `scope` = episodic, derived or all · ← T6, T8 · ½d
+- [x] **T10 Derived search:** hybrid search over `memory_chunks`; `scope` = episodic, derived or all · ← T6, T8 · ½d
   - Done when a scoped search returns file lines with their paths
+  - Notes: `Searcher.search(ns, query, scope=, k=)` returns `StepHit`s and `ChunkHit`s (path, line range, text). With `all`, each side (vector and keyword) ranks steps and chunks together before RRF, so the closest row wins whichever store it is in; merging two separate RRF lists would score both stores' top hits the same. Each table keeps its own index scan, joined with `UNION ALL`. Ties go to derived memory. `search_steps` is now `scope="episodic"`, and the week-1 tests pass unchanged.
+  - Also: on pgvector 0.8+ searches set `hnsw.iterative_scan = strict_order`, so an HNSW scan can't return too few rows after filtering by namespace when other users' rows are closer. It's decided by extension version, because asking whether the setting exists fails before the library is loaded in a fresh session. (The planner picks the namespace index at test sizes, so this guards against a plan that couldn't be reproduced here.)
 - [ ] **T11 `tools.py`:** the five tools with Pydantic schemas, scoped by namespace · ← T9, T10 · ½d
   - Done when every tool has a unit test
 - [ ] **T12 `plugins.py`:** session start (inject `memory.md`), step logger hook, session end · ← T5, T9 · ½d

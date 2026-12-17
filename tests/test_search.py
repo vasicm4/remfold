@@ -9,9 +9,10 @@ from remfold.core.db import open_pool
 from remfold.core.embed_queue import EmbeddingWorker
 from remfold.core.episodes import EpisodeNotFound, EpisodeStore, Role
 from remfold.core.fakes import FakeEmbedder
+from remfold.core.files import FileStore
 from remfold.core.llm import EmbedKind, LLMError, get_embedder
 from remfold.core.migrate import migrate
-from remfold.core.search import Searcher
+from remfold.core.search import ChunkHit, Searcher, StepHit
 from tests.conftest import TEST_EMBEDDING_DIM as DIM
 
 PLANTED = "Never write scripts in /tmp, use ./scratch instead."
@@ -162,6 +163,81 @@ async def test_vector_side_is_not_starved_by_other_namespaces(pool: AsyncConnect
     hits = await Searcher(pool, embedder, candidates=5).search_steps("u1", query)
     assert [h.content for h in hits] == [PLANTED]
     assert hits[0].vector_rank == 1
+
+
+# ---------------------------------------------------------------- derived and scope
+
+PREFS = "# Coding\n\n- Never write scripts in /tmp, use ./scratch instead.\n- Prefer dark mode."
+
+
+async def seeded_both(pool: AsyncConnectionPool, embedder: FakeEmbedder) -> FileStore:
+    await seeded(pool, embedder, embed=False)
+    files = FileStore(pool)
+    await files.add("u1", "preferences/coding.md", PREFS, reason="told by the user")
+    await files.add("u1", "projects/falcon.md", "Project Falcon is paused.", reason="r")
+    await EmbeddingWorker(pool, embedder).drain()
+    return files
+
+
+async def test_derived_search_returns_file_lines_with_paths(pool: AsyncConnectionPool) -> None:
+    embedder = FakeEmbedder(DIM)
+    await seeded_both(pool, embedder)
+    hits = await Searcher(pool, embedder).search("u1", "scripts in tmp", scope="derived", k=3)
+    assert all(isinstance(h, ChunkHit) for h in hits)
+    top = hits[0]
+    assert isinstance(top, ChunkHit)
+    assert (top.path, top.line_start, top.line_end) == ("preferences/coding.md", 3, 3)
+    assert top.text == "- Never write scripts in /tmp, use ./scratch instead."
+    assert top.vector_rank == 1 and top.keyword_rank == 1
+
+
+async def test_scope_selects_the_stores(pool: AsyncConnectionPool) -> None:
+    embedder = FakeEmbedder(DIM)
+    await seeded_both(pool, embedder)
+    searcher = Searcher(pool, embedder)
+    episodic = await searcher.search("u1", "tmp scripts", scope="episodic", k=50)
+    assert episodic and all(isinstance(h, StepHit) for h in episodic)
+    both = await searcher.search("u1", "tmp scripts", scope="all", k=50)
+    kinds = {type(h) for h in both}
+    assert kinds == {StepHit, ChunkHit}
+    # The step and the file line say the same thing; the tie goes to the file.
+    assert isinstance(both[0], ChunkHit) and isinstance(both[1], StepHit)
+    assert both[0].score >= both[1].score
+    with pytest.raises(ValueError):
+        await searcher.search("u1", "tmp", scope="everything")  # type: ignore[arg-type]
+
+
+async def test_all_scope_ranks_both_stores_on_one_scale(pool: AsyncConnectionPool) -> None:
+    """A file line that is the closest match must beat every step, not tie the best one."""
+    query = "falcon status"
+    embedder = DictEmbedder(DIM, {query: "Project Falcon is paused."})
+    await seeded_both(pool, embedder)
+    hits = await Searcher(pool, embedder).search("u1", query, scope="all", k=5)
+    top = hits[0]
+    assert isinstance(top, ChunkHit) and top.path == "projects/falcon.md"
+    assert top.vector_rank == 1 and top.keyword_rank == 1
+
+
+async def test_derived_search_is_scoped_and_skips_deleted_files(pool: AsyncConnectionPool) -> None:
+    embedder = FakeEmbedder(DIM)
+    files = await seeded_both(pool, embedder)
+    await files.add("u2", "theirs.md", "u2 keeps scripts out of /tmp too", reason="r")
+    await EmbeddingWorker(pool, embedder).drain()
+    searcher = Searcher(pool, embedder)
+    hits = await searcher.search("u1", "tmp scripts", scope="derived", k=50)
+    assert hits and all(h.path != "theirs.md" for h in hits)  # type: ignore[union-attr]
+    await files.delete("u1", "preferences/coding.md", reason="r")
+    hits = await searcher.search("u1", "tmp scripts", scope="derived", k=50)
+    assert all(h.path != "preferences/coding.md" for h in hits)  # type: ignore[union-attr]
+
+
+async def test_new_file_lines_are_found_before_they_are_embedded(
+    pool: AsyncConnectionPool,
+) -> None:
+    files = FileStore(pool)
+    await files.add("u1", "a.md", "- deploys go through the staging cluster", reason="r")
+    [hit] = await Searcher(pool, FakeEmbedder(DIM)).search("u1", "staging", scope="derived")
+    assert isinstance(hit, ChunkHit) and hit.vector_rank is None
 
 
 # ---------------------------------------------------------------- fetch
