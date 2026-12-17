@@ -13,6 +13,10 @@ does for episode steps; pass `EmbeddingWorker.notify` as `on_write`.
 
 A deleted file keeps its row and history. Creating the same path again starts
 a new row at version 1; `history()` follows a path across both.
+
+The `memory.md` index (see `remfold.core.index`) is regenerated in the same
+transaction as every write. It is a row of its own, readable like any file but
+never written directly, with no history and no chunks.
 """
 
 import re
@@ -27,6 +31,7 @@ from psycopg.rows import class_row
 from psycopg_pool import AsyncConnectionPool
 
 from remfold.core.chunking import chunk_markdown
+from remfold.core.index import EMPTY_INDEX, INDEX_PATH, is_reserved, render_index, summarize
 
 
 class ChangedBy(StrEnum):
@@ -88,6 +93,7 @@ class MemoryFile:
     namespace: str
     path: str
     content: str
+    summary: str
     version: int
     created_at: datetime
     updated_at: datetime
@@ -213,7 +219,7 @@ def remove_text(content: str, start: int, end: int) -> str:
 
 # ---------------------------------------------------------------- store
 
-_FILE_COLS = "id, namespace, path, content, version, created_at, updated_at, deleted_at"
+_FILE_COLS = "id, namespace, path, content, summary, version, created_at, updated_at, deleted_at"
 
 _REBUILD_CHUNKS = """
 WITH old AS (
@@ -257,19 +263,32 @@ class FileStore:
             raise FileNotFound(f"no memory file at {path!r}")
         return file
 
+    async def index(self, namespace: str) -> str:
+        """The `memory.md` text for `namespace` (a placeholder if it has no files yet)."""
+        async with self.pool.connection() as conn:
+            row = await (
+                await conn.execute(
+                    "SELECT content FROM memory_files "
+                    "WHERE namespace = %s AND path = %s AND deleted_at IS NULL",
+                    (namespace, INDEX_PATH),
+                )
+            ).fetchone()
+        return row[0] if row else EMPTY_INDEX
+
     async def list_files(self, namespace: str, prefix: str = "") -> list[MemoryFile]:
-        """Live files, sorted by path. `prefix` is a folder ('projects') or path start."""
+        """Live files, sorted by path, without the index. `prefix` is a folder
+        ('projects') or the start of a path."""
         prefix = prefix.strip().lstrip("/")
         async with self.pool.connection() as conn:
             cur = conn.cursor(row_factory=class_row(MemoryFile))
             await cur.execute(
                 f"""
                 SELECT {_FILE_COLS} FROM memory_files
-                WHERE namespace = %s AND deleted_at IS NULL
+                WHERE namespace = %s AND deleted_at IS NULL AND path <> %s
                   AND left(path, length(%s::text)) = %s::text
                 ORDER BY path
                 """,
-                (namespace, prefix, prefix),
+                (namespace, INDEX_PATH, prefix, prefix),
             )
             return await cur.fetchall()
 
@@ -490,6 +509,11 @@ class FileStore:
     ) -> MemoryFile:
         _check_namespace(namespace)
         path = normalize_path(path)
+        if is_reserved(path):
+            raise InvalidPath(
+                f"{INDEX_PATH} is generated from the other files and cannot be written; "
+                "change those files instead"
+            )
         reason = _check_reason(reason)
         changed_by = ChangedBy(changed_by)
         if (changed_by is ChangedBy.DREAM) != (dream_run_id is not None):
@@ -551,7 +575,34 @@ class FileStore:
         return file
 
     async def _after_change(self, conn: AsyncConnection, namespace: str) -> None:
-        """Hook run inside the write transaction, after the file is stored."""
+        """Regenerate the index, inside the write transaction and under its lock."""
+        rows = await (
+            await conn.execute(
+                "SELECT path, summary FROM memory_files "
+                "WHERE namespace = %s AND deleted_at IS NULL AND path <> %s",
+                (namespace, INDEX_PATH),
+            )
+        ).fetchall()
+        text = render_index([(path, summary) for path, summary in rows])
+        updated = await conn.execute(
+            """
+            UPDATE memory_files SET content = %s, version = version + 1, updated_at = now()
+            WHERE namespace = %s AND path = %s AND deleted_at IS NULL AND content <> %s
+            """,
+            (text, namespace, INDEX_PATH, text),
+        )
+        if updated.rowcount == 0:
+            await conn.execute(
+                """
+                INSERT INTO memory_files (namespace, path, content)
+                SELECT %s, %s, %s
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM memory_files
+                    WHERE namespace = %s AND path = %s AND deleted_at IS NULL
+                )
+                """,
+                (namespace, INDEX_PATH, text, namespace, INDEX_PATH),
+            )
 
     @staticmethod
     async def _lock_namespace(conn: AsyncConnection, namespace: str) -> None:
@@ -586,9 +637,9 @@ class FileStore:
     async def _insert(conn: AsyncConnection, namespace: str, path: str, content: str) -> MemoryFile:
         cur = conn.cursor(row_factory=class_row(MemoryFile))
         await cur.execute(
-            f"INSERT INTO memory_files (namespace, path, content) VALUES (%s, %s, %s) "
-            f"RETURNING {_FILE_COLS}",
-            (namespace, path, content),
+            f"INSERT INTO memory_files (namespace, path, content, summary) "
+            f"VALUES (%s, %s, %s, %s) RETURNING {_FILE_COLS}",
+            (namespace, path, content, summarize(content)),
         )
         file = await cur.fetchone()
         assert file is not None
@@ -599,10 +650,11 @@ class FileStore:
         cur = conn.cursor(row_factory=class_row(MemoryFile))
         await cur.execute(
             f"""
-            UPDATE memory_files SET content = %s, version = version + 1, updated_at = now()
+            UPDATE memory_files
+            SET content = %s, summary = %s, version = version + 1, updated_at = now()
             WHERE id = %s RETURNING {_FILE_COLS}
             """,
-            (content, file_id),
+            (content, summarize(content), file_id),
         )
         file = await cur.fetchone()
         assert file is not None
@@ -615,7 +667,8 @@ class FileStore:
         await cur.execute(
             f"""
             UPDATE memory_files
-            SET content = '', version = version + 1, updated_at = now(), deleted_at = now()
+            SET content = '', summary = '', version = version + 1,
+                updated_at = now(), deleted_at = now()
             WHERE id = %s RETURNING {_FILE_COLS}
             """,
             (file_id,),

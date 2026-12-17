@@ -16,6 +16,9 @@ TABLES = {"episodes", "steps", "memory_files", "memory_chunks", "file_versions",
 DIM = 8
 
 
+ALL = [m.name for m in load_migrations()]
+
+
 @pytest.fixture
 def migrated(db_url: str) -> str:
     migrate(db_url, DIM)
@@ -29,7 +32,7 @@ def test_bundled_migrations_load() -> None:
 
 def test_creates_all_tables_and_indexes(db_url: str) -> None:
     applied = migrate(db_url, DIM)
-    assert applied == ["0001_init.sql"]
+    assert applied == ALL
     with psycopg.connect(db_url) as conn:
         tables = {r[0] for r in conn.execute("SELECT tablename FROM pg_tables")}
         assert tables >= TABLES
@@ -43,7 +46,7 @@ def test_creates_all_tables_and_indexes(db_url: str) -> None:
 
 def test_rerun_is_a_no_op(migrated: str) -> None:
     assert migrate(migrated, DIM) == []
-    assert applied_migrations(migrated) == ["0001_init.sql"]
+    assert applied_migrations(migrated) == ALL
 
 
 def test_embedding_dim_comes_from_settings(migrated: str) -> None:
@@ -76,10 +79,13 @@ def test_edited_migration_is_refused(migrated: str) -> None:
 
 
 def test_failed_migration_rolls_back(migrated: str) -> None:
-    bad = [*load_migrations(), Migration(2, "0002_bad.sql", "CREATE TABLE x (a int); SELECT 1/0;")]
+    bad = [
+        *load_migrations(),
+        Migration(999, "0999_bad.sql", "CREATE TABLE x (a int); SELECT 1/0;"),
+    ]
     with pytest.raises(psycopg.errors.DivisionByZero):
         migrate(migrated, DIM, bad)
-    assert applied_migrations(migrated) == ["0001_init.sql"]
+    assert applied_migrations(migrated) == ALL
     with psycopg.connect(migrated) as conn:
         assert conn.execute("SELECT to_regclass('x')").fetchone() == (None,)
 
@@ -100,7 +106,7 @@ def test_concurrent_runs_apply_once(db_url: str) -> None:
     for t in threads:
         t.join()
     assert not errors
-    assert sorted(len(r) for r in results) == [0, 0, 0, 1]
+    assert sorted(len(r) for r in results) == [0, 0, 0, len(ALL)]
 
 
 def _episode(conn: psycopg.Connection) -> str:
@@ -176,7 +182,7 @@ def test_file_versions_are_append_only_and_dream_needs_a_run(migrated: str) -> N
 
 def test_cli_init(db_url: str, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["init", "--database-url", db_url, "--embedding-dim", "8"]) == 0
-    assert "Applied 1 migration(s)" in capsys.readouterr().out
+    assert f"Applied {len(ALL)} migration(s)" in capsys.readouterr().out
     assert main(["init", "--database-url", db_url, "--embedding-dim", "8"]) == 0
     assert "up to date" in capsys.readouterr().out
     assert main(["init", "--database-url", db_url, "--embedding-dim", "16"]) == 1
