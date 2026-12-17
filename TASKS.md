@@ -155,8 +155,19 @@ Known and left for later:
     - `EpisodeStore.undreamed(ns)` lists closed, undreamed episodes, oldest first.
   - Finding: Ollama's default context is 4096 tokens, and a longer prompt fails rather than being truncated. New setting `REMFOLD_OLLAMA_NUM_CTX`, default 16384, is passed by LiteLLM chat calls. On this CPU a 19k-token prompt took 3m22s.
   - Live (gemma4): on the metric session it returned one correction for `projects/falcon.md`, quoting the replaced line exactly, in 29s.
-- [ ] **T19 Apply pass:** findings → ops with `changed_by=dream` and a reason; sets `dreamed_at` · ← T18 · ½d
+- [x] **T19 Apply pass:** findings → ops with `changed_by=dream` and a reason; sets `dreamed_at` · ← T18 · ½d
   - Done when episodes are marked and versions carry reasons
+  - Notes:
+    - `dream/write.py` turns findings into operations in code, with no second LLM call. A finding already says what, where and what it supersedes, so this pass costs nothing and cannot invent text.
+      - A correction whose `replaces` text occurs once in some file becomes an `update`. The named file is tried first, then the others.
+      - Every other finding becomes an `add`, with one operation per file; a new file gets a heading made from its name.
+      - Bad or reserved paths go to `notes/unsorted.md`. A missing extension becomes `.md`.
+      - A correction whose old text can't be found is added anyway; the consolidate pass resolves the contradiction.
+    - `dream/pipeline.py` `Dreamer.dream(ns)`:
+      - Takes a session advisory lock, so there is one dream per namespace. While holding it, any run still marked running is marked failed ("interrupted").
+      - Loads up to 50 undreamed episodes, extracts, then applies the operations, marks the episodes `dreamed_at` and records `episodes_in` in one transaction.
+      - Logs tokens and the prompt version.
+      - An `LLMError` fails the run and leaves its episodes for the next dream. No new sessions means no run row at all.
 - [ ] **T20 Consolidate pass:** split, merge, resolve contradictions, rebuild `memory.md` · ← T19 · 1d
   - Done when split and merge show up in the scripted tests
 - [ ] **T21 CLI + worker:** `remfold dream`, APScheduler worker (6h default), `inspect`, `rollback --dream <id>`, `export` · ← T20 · 1d
