@@ -71,8 +71,15 @@ Known and left for later:
   - Done when every tool has a unit test
   - Notes: `TOOLS` lists name, description and input model (`extra="forbid"`, every field described), which the adapters turn into tool definitions. `MemoryTools(namespace, ...)` is bound to one namespace, and namespace is never a tool argument. `call(name, args)` validates the arguments and returns a `ToolOutput(text, is_error)`. Mistakes the agent can fix (bad path, text not found or ambiguous, bad session ID, invalid arguments) come back as errors with a hint. Database failures still raise. `fetch_memory(path="memory.md")` returns the index, and a folder path lists its files with their summaries. Transcripts are capped at 30,000 characters (2,000 per step). Search results show `path:line`, or the session ID and step, so the agent can fetch what it found.
   - Finding: search always returns up to k rows, because the vector side has no distance cutoff, so a query about something never discussed still gets the nearest unrelated memories. A cutoff depends on the embedding model; tune it with the benchmark (T23/T27).
-- [ ] **T12 `plugins.py`:** session start (inject `memory.md`), step logger hook, session end · ← T5, T9 · ½d
+- [x] **T12 `plugins.py`:** session start (inject `memory.md`), step logger hook, session end · ← T5, T9 · ½d
   - Done when the plugin lifecycle is tested
+  - Notes: `MemoryPlugin(namespace, ...)` has framework-neutral hooks for the adapters to call:
+    - `on_session_start` opens an episode and returns `SessionStart.system_prompt(base)`, which is the base prompt plus the usage instructions and `memory.md` in `<memory_index>`. The instructions are versioned as `PROMPT_VERSION`. The prompt is a snapshot taken at session start, as in MemCurrent.
+    - `on_step`, `on_tool_call` and `on_tool_result` log steps. Tool calls are stored as JSON, with the tool name and call ID in metadata.
+    - `on_session_end` closes the episode.
+
+    A step logged before start opens an episode itself, behind a lock, so parallel calls make only one. Blank steps are skipped, and steps over 100,000 characters are cut. Logging failures are warnings unless `strict=True`. A closing `</memory_index>` inside memory text is defused.
+  - Known: an episode left open by a crashed agent never reaches dreaming; the T21 worker should close episodes that have been idle too long. Starting a session raises if the database is down, rather than running with no memory.
 - [ ] **T13 MCP server:** FastMCP over stdio and streamable HTTP; namespace from config or env; `memory.md` as an MCP resource or prompt; Claude Code `SessionStart` hook snippet · ← T11, T12 · 1d
   - Done when tools are listed in Claude Code and an add then a search work
 - [ ] **T14 SDK client + LangGraph adapter + example** (`examples/langgraph_agent.py`) · ← T11, T12 · 1d
