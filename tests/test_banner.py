@@ -14,7 +14,7 @@ class Tty(io.StringIO):
 def test_banner_is_plain_text_without_colour() -> None:
     text = banner(color=False)
     assert "\033" not in text and "agent memory that dreams" in text
-    assert "'.___.;" in text  # the moon
+    assert "'.__.__.'" in text and "Z" in text  # the sleeping moon
     assert len(text.splitlines()) == 7 and all(line == line.rstrip() for line in text.splitlines())
 
 

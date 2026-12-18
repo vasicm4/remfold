@@ -6,7 +6,7 @@ uv run python docs/banner_svg.py
 from html import escape
 from pathlib import Path
 
-from remfold.banner import MOON, MOON_COLOR, WORDMARK, WORDMARK_COLORS
+from remfold.banner import MOON, WORDMARK, WORDMARK_COLORS, moon_color, runs
 
 # xterm-256 colour numbers used by the banner, as hex.
 HEX = {183: "#d7afff", 177: "#d787ff", 141: "#af87ff", 135: "#af5fff", 99: "#875fff"}
@@ -30,8 +30,11 @@ def render() -> str:
         y = PAD_Y + SIZE + i * LINE
         rows.append(
             f'  <text x="{PAD_X}" y="{y}">'
-            f'<tspan fill="{HEX[MOON_COLOR]}">{_text(moon + gap)}</tspan>'
-            f'<tspan fill="{HEX[color]}">{_text(word.rstrip())}</tspan></text>'
+            + "".join(
+                f'<tspan fill="{HEX[c]}">{_text(t)}</tspan>'
+                for t, c in runs(moon + gap, moon_color)
+            )
+            + f'<tspan fill="{HEX[color]}">{_text(word.rstrip())}</tspan></text>'
         )
     return "\n".join(
         [
