@@ -1,23 +1,116 @@
 # Remfold
 
-Open-source memory for agents, inspired by the published MemCurrent design. It keeps an append-only **episodic** log of sessions and a **derived** profile in markdown files, and an offline **dreaming** job folds new sessions into that profile. It runs on Python and Postgres + pgvector, and you connect to it through an MCP server or a Python SDK.
+Open-source memory for AI agents, inspired by the published MemCurrent design.
 
-> Pre-alpha. See [TASKS.md](TASKS.md) for progress.
+Remfold keeps two kinds of memory for each user or agent profile (a *namespace*):
 
-## Development
+- **Episodic:** an append-only log of every session, searchable by meaning and by keyword.
+- **Derived:** a small tree of markdown files (`people/caroline.md`, `preferences/coding.md`) with an index, `memory.md`, that goes into every session prompt.
+
+The agent reads and writes derived memory through five tools. An offline **dreaming** job then folds finished sessions into the files: it extracts what matters, applies it as versioned edits with reasons, and consolidates by splitting, merging and resolving contradictions. Every change can be inspected and rolled back.
+
+It runs on Python and Postgres with pgvector. Agents connect through an MCP server (Claude Code and any MCP client) or a Python SDK with adapters for LangGraph, the OpenAI Agents SDK and the Claude Agent SDK. Models go through LiteLLM; the defaults are local Ollama models.
+
+> Remfold is an independent project. It is not affiliated with Databricks and is not MemCurrent; it follows the design Databricks published.
+
+## Quickstart (from a clone)
+
+You need Python 3.12+, [uv](https://docs.astral.sh/uv/), Docker and [Ollama](https://ollama.com)
+(or an API key for a hosted model; see below).
 
 ```bash
-uv sync --all-extras       # the framework adapters are optional extras
-cp .env.example .env          # settings; every one is also a REMFOLD_* env var
-docker compose up -d --wait   # Postgres 16 + pgvector on localhost:5432
-ollama pull gemma4 && ollama pull nomic-embed-text   # default local models
-uv run ruff check && uv run ruff format --check
-uv run pytest                 # starts its own pgvector container (needs Docker)
-uv run pytest -m live         # also calls the real models (needs Ollama running)
+git clone https://github.com/vasicm4/remfold && cd remfold
+uv sync --all-extras                                  # the library, its adapters and the examples
+docker compose up -d --wait                           # Postgres 16 + pgvector on localhost:5432
+ollama pull gemma4 && ollama pull nomic-embed-text    # the default local models (~10 GB)
+uv run remfold init                                   # create the tables
+
+# Session 1 states a rule; session 2 is a fresh process that only has memory to go on.
+uv run python examples/langgraph_agent.py "Never write scripts in /tmp; use ./scratch. Remember that."
+uv run python examples/langgraph_agent.py "Write a log cleanup script. Where will you save it?"
+
+uv run remfold dream      # fold the two sessions into the memory files
+uv run remfold inspect    # files, sessions waiting, recent dreams
 ```
 
-To run the tests against an existing server instead, set
-`REMFOLD_TEST_DATABASE_URL` (the user needs rights to create databases).
+To use a hosted model instead of Ollama, set for example
+`REMFOLD_LLM_MODEL=openai/gpt-4o-mini`, `REMFOLD_DREAM_MODEL=openai/gpt-4o-mini`,
+`REMFOLD_EMBEDDING_MODEL=openai/text-embedding-3-small` and `REMFOLD_EMBEDDING_DIM=1536`
+(on a new database), plus the provider's API key. Every setting is listed in
+[`.env.example`](.env.example).
+
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph Agents
+        CC["Claude Code<br/>(MCP + hooks)"]
+        SDK["LangGraph · OpenAI Agents ·<br/>Claude Agent SDK"]
+    end
+    subgraph Remfold
+        T["5 memory tools<br/>search · fetch · add · update · delete"]
+        P["session plugin<br/>memory.md in the prompt · step logger"]
+        D["dreamer<br/>extract → apply → consolidate"]
+        W["worker<br/>every 6h"]
+    end
+    subgraph Postgres["Postgres + pgvector"]
+        E[("episodes · steps")]
+        F[("memory_files · file_versions<br/>memory_chunks · memory.md")]
+        R[("dream_runs")]
+    end
+    CC --> T
+    SDK --> T
+    CC --> P
+    SDK --> P
+    P -->|log sessions| E
+    P -->|read index| F
+    T -->|hybrid search| E
+    T <-->|read · write| F
+    W --> D
+    D -->|new sessions| E
+    D -->|versioned edits with reasons| F
+    D --> R
+```
+
+- **During a session**, the plugin puts the instructions, the `memory.md` index and short files into the system prompt, and logs every step as an episode. The agent saves and corrects memory with the tools as it works.
+- **Search** is hybrid: pgvector cosine similarity and Postgres full-text rank, merged with reciprocal rank fusion, over session steps, memory file lines, or both.
+- **Dreaming** (on a schedule, or `remfold dream`) reads the sessions not yet dreamed together with the current memory. It writes findings as edits through a validator, in one transaction, then consolidates the files. A failed dream leaves its sessions for the next one.
+- **Every write** is a new file version with who made it (`agent`, `dream` or `user`) and why. `remfold rollback --dream <id>` undoes a dream.
+
+## Results
+
+An ablation on a [LoCoMo](https://github.com/snap-research/locomo) subset: 2 conversations
+(38 sessions), 30 questions each, 3 repeats per setup. Every setup uses Mistral Small 4
+(`mistral-small-2603`) to answer, judge, and write memory, with local `nomic-embed-text`
+embeddings. Mem0 runs on the same models.
+
+| Setup | What the answerer sees | Accuracy | 95% CI | Temporal | Tokens in / question |
+|---|---|---|---|---|---|
+| Floor | nothing | 16.7 ± 1.7% | 8–26 | 6% | 107 |
+| D-dream | memory files written by dreaming only | 57.8 ± 1.9% | 47–68 | 92% | 2,019 |
+| E | episodic search (top 10 past steps) | 62.2 ± 2.5% | 49–73 | 49% | 721 |
+| D-both | memory files from the tools and dreaming | 66.1 ± 4.2% | 56–76 | 90% | 911 |
+| Mem0 | Mem0's top 10 memories | 68.3 ± 4.4% | 59–78 | 67% | 543 |
+| D-tools | memory files written by the agent's tools only | 69.4 ± 1.0% | 59–79 | 90% | 874 |
+| Ceiling | the whole conversation | 69.4 ± 1.0% | 58–80 | 53% | 15,206 |
+| **Remfold** | memory files (tools + dreaming) + episodic search | **77.2 ± 3.9%** | 67–86 | 94% | 1,531 |
+
+- The full system scores highest, with a tenth of the Ceiling's input tokens. With only
+  60 questions the intervals overlap, so read it as a direction, not a settled result.
+- Memory files fix time questions. They store absolute dates, and every setup with them gets
+  about 90% of temporal questions right, against about 50% when the answerer reads raw sessions.
+- Dreaming alone keeps too little. It wrote about 8k characters per conversation, against
+  18.5k for the online tools, and loses the details multi-hop questions need. Databricks
+  reported the opposite ordering for MemCurrent.
+- Writing memory costs about 12.5k LLM tokens per session for Remfold, and 24k for Mem0.
+
+On 30 [LongMemEval-S](https://github.com/xiaowu0162/LongMemEval) questions (about 48 sessions
+each), episodic search scores 64.4 ± 1.9% and the Ceiling 43.3%, after cutting each history to
+fit the provider's token limits. The memory-file setups were not run there.
+
+Full tables, with per-category accuracy and ingest cost, are in [`bench/results/`](bench/results/).
+How the setups were built, and what differs from MemCurrent, is in the
+[write-up](docs/writeup.md). To reproduce: `make ablation BENCH=locomo` (see [Benchmarks](#benchmarks)).
 
 ## Use it from Python (SDK)
 
@@ -99,14 +192,51 @@ The worker also closes sessions idle for `REMFOLD_EPISODE_IDLE_HOURS` (default 1
 ## Benchmarks
 
 ```bash
-uv run python -m bench run locomo --setup none --conversations 1 --questions 20
+uv sync --group bench                      # also installs Mem0, for the baseline
+make ablation BENCH=locomo                 # every setup, 3 repeats, then the table
+uv run python -m bench run locomo --setup none,episodic --conversations 1 --questions 20
+uv run python -m bench run longmemeval --setup episodic --conversations 12
+uv run python -m bench report locomo       # the table for the latest run group
 ```
 
-The first run downloads [LoCoMo](https://github.com/snap-research/locomo) into
-`bench/data/` and checks it against a pinned checksum. The dataset is licensed
-CC BY-NC 4.0 and is not part of this repository. Results are written as JSON to
-`bench/results/raw/`, with the models, prompt hashes and question subset used.
-Calls at temperature 0 are cached in `~/.cache/remfold/`, so a repeated run is
-instant; set `REMFOLD_CACHE_DIR=` (empty) to measure latency again.
+The results above used Mistral Small 4 for chat: put `MISTRAL_API_KEY`,
+`REMFOLD_LLM_MODEL=mistral/mistral-small-2603` and `REMFOLD_DREAM_MODEL=mistral/mistral-small-2603`
+in `.env` (see [`.env.example`](.env.example)) and keep the local embeddings. The run made
+11.7M input tokens of calls, most of them hitting Mistral's prompt cache. On the local Ollama
+defaults the same run takes many hours on a CPU. For a provider with a tokens-per-minute limit,
+`--full-context-chars` caps what the `full` setup sends.
 
-Licensed under Apache-2.0.
+Setups: `none` (no memory), `full` (the whole conversation in context), `episodic`,
+`tools` (memory files written online by an agent with the memory tools), `dream`
+(files written only by dreaming), `remfold` (tools and dreaming; reported as `both`,
+the files alone, and `remfold`, the files plus episodic search) and `mem0` (Mem0 on
+the same models). See [`bench/setups.py`](bench/setups.py).
+
+Datasets are downloaded on first use into `bench/data/` and checked against pinned
+checksums: [LoCoMo](https://github.com/snap-research/locomo) (CC BY-NC 4.0, so it is not
+part of this repository) and the cleaned
+[LongMemEval](https://github.com/xiaowu0162/LongMemEval) S split (MIT). Each LongMemEval
+question is graded with that benchmark's own judge prompt for its question type.
+Results are written as JSON to `bench/results/raw/`, with the models, prompt hashes,
+question subset and ingest costs. Calls at temperature 0 are cached in
+`~/.cache/remfold/`; each repeat after the first gets its own cache, so it makes fresh calls.
+
+## Development
+
+```bash
+uv sync --all-extras --group bench
+cp .env.example .env          # settings; every one is also a REMFOLD_* env var
+docker compose up -d --wait
+make lint
+make test                     # starts its own pgvector container (needs Docker)
+uv run pytest -m live         # also calls the real models (needs Ollama running)
+```
+
+To run the tests against an existing server instead, set
+`REMFOLD_TEST_DATABASE_URL` (the user needs rights to create databases).
+Progress and design notes for every task are in [TASKS.md](TASKS.md).
+
+## Licence
+
+Apache-2.0. Inspired by the published MemCurrent design; see [the write-up](docs/writeup.md)
+for how Remfold follows it and where it differs.

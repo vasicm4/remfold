@@ -277,8 +277,10 @@ Known and left for later:
   - Mem0 spends about 24k tokens per session writing memory, against 12.5k for Remfold's tools plus dreaming.
   - **LongMemEval-S** (30 questions, cheap setups only, as budgeted): Floor 0.0%, E 64.4 ± 1.9 (3 repeats), Ceiling 43.3 (1 repeat). The Ceiling is cut to the latest 300k characters to stay under Mistral's 100k tokens per minute, which drops a median 19 of 48 sessions, and it scores 0% on multi-session questions. The derived setups were not run on LongMemEval: a haystack costs about as much as a whole LoCoMo conversation to dream over.
   - Earlier local gemma4 runs (Floor 0%, Ceiling about 52%) were stopped half-way and are not reported.
-- [ ] **T28 README:** quickstart, architecture diagram, results, "inspired by the published MemCurrent design" · ← T27 · ½d
+- [x] **T28 README:** quickstart, architecture diagram, results, "inspired by the published MemCurrent design" · ← T27 · ½d
   - Done when a fresh clone gets through the quickstart
+  - Notes: rewritten around a quickstart from a clone, a mermaid diagram of agents → tools/plugin/dreamer → Postgres, the LoCoMo results table with its caveats, and how to reproduce them on Mistral. States that Remfold is independent and "inspired by the published MemCurrent design".
+  - Checked in a fresh `git clone` of this repository, on the default local models (gemma4, nomic-embed-text), with its own compose project on another port: `uv sync --all-extras`, `docker compose up`, `remfold init`, both example sessions, `dream` and `inspect` all worked. Session 1 saved the rule; session 2, a new process, said it would save the script to `./scratch/`; the dream applied 2 operations with none rejected. Each step took 45s–1m40s on CPU.
 - [ ] **T29 Blog-style write-up** · ← T27 · 1d
   - Done when the draft is finished
 - [ ] **T30 Release:** PyPI trusted publishing, tag `v0.1.0`, smoke test in a clean venv · ← T28 · ½d
