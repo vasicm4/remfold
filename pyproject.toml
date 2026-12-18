@@ -1,6 +1,6 @@
 [project]
 name = "remfold"
-version = "0.0.1"
+version = "0.1.0"
 description = "Open-source agent memory: episodic logs, derived markdown memory and offline dreaming, inspired by the published MemCurrent design."
 readme = "README.md"
 license = "Apache-2.0"
@@ -43,6 +43,19 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/remfold"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/remfold",
+    "tests",
+    "examples",
+    "bench",
+    "README.md",
+    "LICENSE",
+    "docker-compose.yml",
+    ".env.example",
+]
+exclude = ["bench/data", "bench/results/raw"]
 
 [tool.ruff]
 line-length = 100

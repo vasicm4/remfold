@@ -289,6 +289,9 @@ Known and left for later:
   - Next for dreaming, from this: smaller batches or one extraction per session, so it keeps more detail.
 - [ ] **T30 Release:** PyPI trusted publishing, tag `v0.1.0`, smoke test in a clean venv · ← T28 · ½d
   - Done when v0.1.0 is on PyPI
+  - In progress: version 0.1.0. `.github/workflows/release.yml` runs on a `v*` tag: it checks that the tag matches the package version, builds, installs the wheel in a clean venv against a pgvector service (`remfold --version`, `init`, an add and a search), then publishes with PyPI trusted publishing (no stored token). The sdist now ships only the package, tests, examples, bench code and docs, not the plan, task log, lock file, data or raw results.
+  - Checked locally: the 0.1.0 wheel in a clean Python 3.12 venv passes the same smoke test.
+  - Left for the owner: add the trusted publisher on PyPI (project `remfold`, repository `vasicm4/remfold`, workflow `release.yml`, environment `pypi`), create the `pypi` environment on GitHub, push, then tag `v0.1.0`.
 
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 
