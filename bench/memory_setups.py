@@ -29,13 +29,14 @@ from remfold.dream.pipeline import DreamReport
 from remfold.sdk.client import Remfold
 from remfold.tools import TOOLS
 
-DATE_FORMATS = ("%I:%M %p on %d %B, %Y", "%I:%M %p on %d %b, %Y")
+# LoCoMo: '1:56 pm on 8 May, 2023'. LongMemEval: '2023/05/20 (Sat) 02:21'.
+DATE_FORMATS = ("%I:%M %p on %d %B, %Y", "%I:%M %p on %d %b, %Y", "%Y/%m/%d (%a) %H:%M")
 INGEST_PROMPT = "ingest_tools_v1"
 NO_MEMORIES = "(no memories)"
 
 
 def session_start(session: Session) -> datetime | None:
-    """LoCoMo dates look like '1:56 pm on 8 May, 2023'; ISO dates also work."""
+    """A session's start from its benchmark date (see DATE_FORMATS) or an ISO date."""
     if not session.date_time:
         return None
     text = session.date_time.strip()

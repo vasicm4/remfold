@@ -1,0 +1,55 @@
+[
+  {
+    "question_id": "q-user-1",
+    "question_type": "single-session-user",
+    "question": "What degree did I graduate with?",
+    "question_date": "2023/05/30 (Tue) 23:40",
+    "answer": "Business Administration",
+    "answer_session_ids": ["s-b"],
+    "haystack_dates": ["2023/05/21 (Sun) 10:00", "2023/05/20 (Sat) 02:21"],
+    "haystack_session_ids": ["s-b", "s-a"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "I graduated with a degree in Business Administration.", "has_answer": true},
+        {"role": "assistant", "content": "Congratulations!"}
+      ],
+      [
+        {"role": "user", "content": "How do I boil an egg?"},
+        {"role": "assistant", "content": "Boil it for nine minutes."}
+      ]
+    ]
+  },
+  {
+    "question_id": "q-user-2",
+    "question_type": "single-session-user",
+    "question": "What is my cat called?",
+    "question_date": "2023/06/01 (Thu) 09:00",
+    "answer": "Miso",
+    "answer_session_ids": ["s-c"],
+    "haystack_dates": ["2023/05/25 (Thu) 12:00"],
+    "haystack_session_ids": ["s-c"],
+    "haystack_sessions": [[{"role": "user", "content": "My cat Miso is asleep."}]]
+  },
+  {
+    "question_id": "q-time-1",
+    "question_type": "temporal-reasoning",
+    "question": "How many days ago did I adopt my cat?",
+    "question_date": "2023/06/01 (Thu) 09:00",
+    "answer": 7,
+    "answer_session_ids": ["s-d"],
+    "haystack_dates": ["2023/05/25 (Thu) 12:00"],
+    "haystack_session_ids": ["s-d"],
+    "haystack_sessions": [[{"role": "user", "content": "I adopted a cat today."}]]
+  },
+  {
+    "question_id": "q-time-2_abs",
+    "question_type": "temporal-reasoning",
+    "question": "How many days ago did I adopt my dog?",
+    "question_date": "2023/06/01 (Thu) 09:00",
+    "answer": "You did not mention adopting a dog.",
+    "answer_session_ids": [],
+    "haystack_dates": ["2023/05/25 (Thu) 12:00"],
+    "haystack_session_ids": ["s-e"],
+    "haystack_sessions": [[{"role": "user", "content": "I adopted a cat today."}]]
+  }
+]

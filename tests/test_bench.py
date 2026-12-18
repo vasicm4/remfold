@@ -386,3 +386,107 @@ async def test_remfold_setup_has_both_views(pool, monkeypatch) -> None:  # noqa:
     assert "adoption agencies" in both and "From past conversations" not in both
     assert full.startswith(both) and "From past conversations:" in full
     assert "[1:56 pm on 8 May, 2023] Caroline: I went to the LGBTQ support group" in full
+
+
+# ---------------------------------------------------------------- LongMemEval
+
+LME_FIXTURE = Path(__file__).parent / "fixtures" / "longmemeval_tiny.json"
+
+
+def lme_tiny() -> list:
+    from bench.datasets import longmemeval
+
+    return longmemeval.parse(json.loads(LME_FIXTURE.read_text()))
+
+
+def test_longmemeval_parse_sorts_sessions_and_interleaves_types() -> None:
+    from bench.datasets import longmemeval
+    from bench.memory_setups import session_start
+
+    convs = lme_tiny()
+    # Interleaved by type: the first two cover both types in the fixture.
+    assert [c.id for c in convs] == ["q-user-1", "q-time-1", "q-user-2", "q-time-2_abs"]
+    first = convs[0]
+    assert first.speakers == ("User", "Assistant")
+    assert [s.date_time for s in first.sessions] == [
+        "2023/05/20 (Sat) 02:21",
+        "2023/05/21 (Sun) 10:00",
+    ]
+    assert first.sessions[1].turns[0].speaker == "User"
+    assert first.sessions[1].turns[0].dia_id == "s-b:0"
+    assert session_start(first.sessions[0]).isoformat() == "2023-05-20T02:21:00+00:00"
+    [q] = first.questions
+    assert (q.date, q.category, q.abstention) == (
+        "2023/05/30 (Tue) 23:40",
+        "single-session-user",
+        False,
+    )
+    assert convs[1].questions[0].answer == "7"
+    assert convs[3].questions[0].abstention
+    judge_for = longmemeval.RUBRIC.judge_prompt
+    assert [judge_for(c.questions[0]) for c in convs] == [
+        "judge_lme_default_v1",
+        "judge_lme_temporal_v1",
+        "judge_lme_default_v1",
+        "judge_lme_abstention_v1",
+    ]
+    only = longmemeval.parse(json.loads(LME_FIXTURE.read_text()), ("temporal-reasoning",))
+    assert [c.id for c in only] == ["q-time-1", "q-time-2_abs"]
+
+
+def test_every_longmemeval_judge_prompt_renders() -> None:
+    for name in ("default", "temporal", "update", "preference", "abstention"):
+        text = load_prompt(f"judge_lme_{name}_v1").render(question="Q", gold="G", answer="A")
+        assert "Q" in text and "G" in text and '"CORRECT"' in text
+
+
+async def test_longmemeval_run_uses_its_rubric() -> None:
+    from bench.datasets import longmemeval
+
+    answers = FakeChat(["I don't know"] * 4)
+    verdict = json.dumps({"reasoning": "r", "verdict": "CORRECT"})
+    judge_model = FakeChat([verdict] * 4)
+    [result] = await runner.run(
+        "longmemeval",
+        lme_tiny(),
+        NoMemory(),
+        answer_model=answers,
+        judge_model=judge_model,
+        progress=False,
+        rubric=longmemeval.RUBRIC,
+    )
+    assert "The current date is 2023/05/30 (Tue) 23:40." in answers.calls[0][0]["content"]
+    assert set(result.config["prompts"]) == {
+        "answer_lme_v1",
+        "judge_lme_default_v1",
+        "judge_lme_temporal_v1",
+        "judge_lme_abstention_v1",
+    }
+    judged = [c[0]["content"] for c in judge_model.calls]
+    assert "unanswerable question" in judged[3] and "off-by-one" in judged[1]
+
+
+def test_fetch_downloads_once_and_checks(tmp_path: Path, monkeypatch) -> None:  # noqa: ANN001
+    import hashlib
+    import io
+
+    from bench.datasets import _download
+
+    body = b'{"ok": true}'
+    good = hashlib.sha256(body).hexdigest()
+    calls = []
+
+    def urlopen(url, timeout):  # noqa: ANN001, ANN202
+        calls.append(url)
+        resp = io.BytesIO(body)
+        resp.__enter__ = lambda: resp  # type: ignore[method-assign]
+        return resp
+
+    monkeypatch.setattr(_download.urllib.request, "urlopen", urlopen)
+    path = _download.fetch("https://x.invalid/d.json", tmp_path / "d.json", good)
+    assert path.read_bytes() == body
+    _download.fetch("https://x.invalid/d.json", tmp_path / "d.json", good)
+    assert len(calls) == 1
+    with pytest.raises(_download.ChecksumError):
+        _download.fetch("https://x.invalid/e.json", tmp_path / "e.json", "0" * 64)
+    assert not (tmp_path / "e.json").exists() and not (tmp_path / "e.json.part").exists()

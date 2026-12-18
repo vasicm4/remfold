@@ -5,14 +5,15 @@ The data is licensed CC BY-NC 4.0, so it is downloaded on first use and not
 kept in this repository. The pinned checksum makes every run use the same file.
 """
 
-import hashlib
 import json
 import re
-import urllib.request
 from pathlib import Path
 from typing import Any
 
-from bench.data import Conversation, Question, Session, Turn
+from bench.data import Conversation, Question, Rubric, Session, Turn
+from bench.datasets._download import ChecksumError, fetch
+
+__all__ = ["ChecksumError", "RUBRIC", "download", "load", "parse"]
 
 URL = "https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json"
 SHA256 = "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4"
@@ -32,33 +33,15 @@ CATEGORIES = {
 # Adversarial questions have no answer in the data; evaluations leave them out.
 DEFAULT_CATEGORIES = ("multi_hop", "temporal", "open_domain", "single_hop")
 
+# The answer prompt asks for a few words; one judge prompt for every category.
+RUBRIC = Rubric()
+
 _SESSION_KEY = re.compile(r"^session_(\d+)$")
-
-
-class ChecksumError(RuntimeError):
-    pass
-
-
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def download(data_dir: Path = DEFAULT_DIR) -> Path:
     """Fetch the dataset once and verify it. Returns the local path."""
-    path = data_dir / FILENAME
-    if path.exists():
-        if _sha256(path) != SHA256:
-            raise ChecksumError(f"{path} does not match the pinned checksum; delete it to refetch")
-        return path
-    data_dir.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".part")
-    with urllib.request.urlopen(URL, timeout=60) as resp:
-        tmp.write_bytes(resp.read())
-    if (got := _sha256(tmp)) != SHA256:
-        tmp.unlink()
-        raise ChecksumError(f"downloaded LoCoMo has checksum {got}, expected {SHA256}")
-    tmp.rename(path)
-    return path
+    return fetch(URL, data_dir / FILENAME, SHA256)
 
 
 def _turn_text(turn: dict[str, Any]) -> str:

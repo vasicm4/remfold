@@ -7,12 +7,12 @@ from pathlib import Path
 from typing import Any
 
 from bench import runner
-from bench.datasets import locomo
+from bench.datasets import locomo, longmemeval
 from bench.setups import ALL, SETUPS
 from remfold.config import Settings, get_settings
 from remfold.core.llm import get_chat_model, get_embedder
 
-BENCHMARKS = {"locomo": locomo}
+BENCHMARKS = {"locomo": locomo, "longmemeval": longmemeval}
 RESULTS_DIR = Path(__file__).resolve().parent / "results" / "raw"
 
 
@@ -56,7 +56,11 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"comma-separated setups, or all ({', '.join(ALL)})",
     )
     r.add_argument("--repeats", type=positive_int, default=1, help="independent runs per setup")
-    r.add_argument("--conversations", type=positive_int, help="use the first N conversations")
+    r.add_argument(
+        "--conversations",
+        type=positive_int,
+        help="use the first N conversations (LongMemEval: N questions, each with its own history)",
+    )
     r.add_argument("--questions", type=positive_int, help="sample N questions per conversation")
     r.add_argument("--seed", type=int, default=0, help="seed for the question sample")
     r.add_argument("--concurrency", type=positive_int, default=1, help="questions answered at once")
@@ -121,6 +125,7 @@ async def run_all(args: argparse.Namespace) -> list[Path]:
                 subset=subset,
                 concurrency=args.concurrency,
                 extra_config=extra,
+                rubric=dataset.RUBRIC,
             )
             for result in results:
                 paths.append(runner.write_results(result, args.out))

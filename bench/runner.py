@@ -11,15 +11,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from bench.data import Conversation, Question
+from bench.data import Conversation, Question, Rubric
 from bench.judge import judge
 from bench.metrics import summarize, summarize_by_category, token_f1
 from bench.prompts import Prompt, load_prompt
 from bench.setups import MemorySetup
 from remfold.core.llm import ChatModel
 
-ANSWER_PROMPT = "answer_v1"
-JUDGE_PROMPT = "judge_v1"
+DEFAULT_RUBRIC = Rubric()  # LoCoMo's
 
 
 @dataclass(frozen=True)
@@ -82,6 +81,7 @@ async def _answer_one(
     view: str,
     answer_model: ChatModel,
     answer_prompt: Prompt,
+    max_tokens: int = 100,
 ) -> dict[str, Any]:
     start = time.perf_counter()
     context = await setup.context(conv, question, view)
@@ -90,11 +90,14 @@ async def _answer_one(
             {
                 "role": "user",
                 "content": answer_prompt.render(
-                    speakers=" and ".join(conv.speakers), memory=context, question=question.question
+                    speakers=" and ".join(conv.speakers),
+                    memory=context,
+                    question=question.question,
+                    date=question.date or "unknown",
                 ),
             }
         ],
-        max_tokens=100,
+        max_tokens=max_tokens,
     )
     latency = time.perf_counter() - start
     answer = reply.text.strip()
@@ -136,8 +139,7 @@ async def run(
     concurrency: int = 1,
     extra_config: dict[str, Any] | None = None,
     progress: bool = True,
-    answer_prompt: str = ANSWER_PROMPT,
-    judge_prompt: str = JUDGE_PROMPT,
+    rubric: Rubric = DEFAULT_RUBRIC,
 ) -> list[RunResult]:
     """Ingest each conversation, answer its questions under every view of
     `setup`, then judge them. Returns one result per view.
@@ -148,12 +150,16 @@ async def run(
     """
     chosen = subset.apply(conversations)
     views = tuple(setup.views)
-    prompts = {"answer": load_prompt(answer_prompt), "judge": load_prompt(judge_prompt)}
+    answer_prompt = load_prompt(rubric.answer_prompt)
+    judges = {
+        name: load_prompt(name)
+        for name in sorted({rubric.judge_prompt(q) for c in chosen for q in c.questions})
+    }
     config = {
         "setup": setup.name,
         "answer_model": answer_model.model,
         "judge_model": judge_model.model,
-        "prompts": {p.name: p.sha for p in prompts.values()},
+        "prompts": {p.name: p.sha for p in (answer_prompt, *judges.values())},
         "subset": asdict(subset),
         "conversations": [c.id for c in chosen],
         "concurrency": concurrency,
@@ -177,21 +183,23 @@ async def run(
         nonlocal answered
         async with gate:
             try:
-                record = await _answer_one(conv, q, setup, view, answer_model, prompts["answer"])
+                record = await _answer_one(
+                    conv, q, setup, view, answer_model, answer_prompt, rubric.answer_max_tokens
+                )
             except Exception as exc:  # one failed call must not end a long run
                 record = {**_question_fields(conv, q), "error": f"{type(exc).__name__}: {exc}"}
         answered += 1
         show()
         return record
 
-    async def grade(record: dict[str, Any]) -> dict[str, Any]:
+    async def grade(q: Question, record: dict[str, Any]) -> dict[str, Any]:
         nonlocal judged, correct
         if record.get("error"):
             record = {**record, "correct": False}
         else:
             async with gate:
                 try:
-                    record = await _judge_one(record, judge_model, prompts["judge"])
+                    record = await _judge_one(record, judge_model, judges[rubric.judge_prompt(q)])
                 except Exception as exc:
                     record = {**record, "correct": False, "error": f"judge: {exc}"}
         judged += 1
@@ -207,7 +215,9 @@ async def run(
             ingest_seconds[conv.id] = round(time.perf_counter() - start, 1)
             pairs = [(q, v) for q in conv.questions for v in views]
             answers = await asyncio.gather(*(answer(conv, q, v) for q, v in pairs))
-            graded = await asyncio.gather(*(grade(r) for r in answers))
+            graded = await asyncio.gather(
+                *(grade(q, r) for (q, _), r in zip(pairs, answers, strict=True))
+            )
             for (_, view), record in zip(pairs, graded, strict=True):
                 results[view].records.append(record)
     finally:
@@ -246,10 +256,11 @@ def format_summary(result: RunResult) -> str:
     def num(v: float | None, fmt: str) -> str:
         return "-" if v is None else format(v, fmt)
 
+    width = max(12, *(len(name) for name, _ in rows))
     lines = [
         f"{result.benchmark} · setup={result.setup} · answer={result.config['answer_model']}"
         f" · judge={result.config['judge_model']}",
-        f"{'':12} {'n':>4} {'accuracy':>9} {'F1':>6} {'tokens in':>10} {'latency':>8}",
+        f"{'':{width}} {'n':>4} {'accuracy':>9} {'F1':>6} {'tokens in':>10} {'latency':>8}",
     ]
     if errors := data["overall"].get("errors"):
         lines.append(f"WARNING: {errors} question(s) failed and are not scored; see 'error'")
@@ -258,7 +269,7 @@ def format_summary(result: RunResult) -> str:
         lat = "-" if latency is None else f"{latency:.2f}s"
         tokens = num(s.get("answer_tokens_in"), ".0f")
         lines.append(
-            f"{name:12} {s['n']:>4} {pct(s.get('accuracy')):>9} {num(s.get('f1'), '.3f'):>6}"
+            f"{name:{width}} {s['n']:>4} {pct(s.get('accuracy')):>9} {num(s.get('f1'), '.3f'):>6}"
             f" {tokens:>10} {lat:>8}"
         )
     return "\n".join(lines)

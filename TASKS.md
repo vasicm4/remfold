@@ -246,8 +246,18 @@ Known and left for later:
     - CLI: `--setup` takes a comma list or `all`. `--repeats N` runs each setup N times from scratch, each repeat with its own LLM cache (`<cache>/bench-repeats/rN`), so repeats make fresh calls but can still be rerun from cache. The judge and the embedder are shared across repeats. Files are named `<group>-<benchmark>-<view>-r<repeat>.json`, with one `--group` per invocation.
     - `make bench BENCH=locomo` runs every setup with 3 repeats on `--conversations 2 --questions 30`. Change these with `SETUPS=`, `REPEATS=` and `BENCH_ARGS=`.
   - Checked live: every setup on the tiny fixture with gemma4 against docker-compose. The tool agent wrote dated facts to `people/ana.md` and `people/ben.md` in about 15s per session.
-- [ ] **T25 LongMemEval (s) loader**; ConvoMem 500-sample subset if time allows · ← T7 · ½–1d
+- [x] **T25 LongMemEval (s) loader**; ConvoMem 500-sample subset if time allows · ← T7 · ½–1d
   - Done when the loaders feed the same runner
+  - Notes:
+    - `bench/datasets/longmemeval.py` uses the cleaned S release (MIT licence), pinned to a Hugging Face revision and a SHA-256, and downloads it on first use (277 MB) into `bench/data/`. `bench/datasets/_download.py` now does the checksummed download for both loaders, streaming to disk.
+    - Each of the 500 questions becomes its own `Conversation`: its ~50 haystack sessions with speakers `User` and `Assistant`, plus one question. Sessions are sorted by date, because 211 haystacks are out of order in the file. Questions are interleaved by type, so `--conversations N` takes the first N questions and covers every type.
+    - `Question` gained `date` (when it is asked; LongMemEval's temporal questions count from it) and `abstention` (ids ending `_abs`, 30 of them).
+    - Each benchmark now has a `Rubric`: answer prompt, answer length and a judge prompt per question. LoCoMo's is unchanged. LongMemEval answers with `answer_lme_v1`, which gives the current date, allows 200 tokens for personalised recommendations, and says "I don't know" rather than guessing. It is judged with LongMemEval's own per-type prompts from `src/evaluation/evaluate_qa.py`: default, temporal (off-by-one days allowed), knowledge-update, preference (rubric) and abstention. They are reworded only to return our JSON verdict instead of yes or no. A result records the hash of every judge prompt it used.
+  - Live smoke run (gemma4, first 2 questions): none 0/2, full 1/2, episodic 2/2.
+    - The ceiling keeps only the last 100k characters, which is 9 or 10 of about 50 sessions, and took about 170s per question on CPU, because each question has its own 20k-token prompt.
+    - Episodic ingest of a ~490k-character haystack took about 50s.
+    - A haystack is about 130k tokens, so dreaming over one costs about as much as a whole LoCoMo conversation. T27 has to size LongMemEval runs with that in mind.
+  - ConvoMem: not done. It is optional, and with LongMemEval's cost per question on CPU it would not be run in week 4 anyway.
 - [ ] **T26 Mem0 baseline adapter** (same model and embedder) · ← T24 · ½d
   - Done when Mem0 results appear in the table
 - [ ] **T27 Run the ablations and generate the report** (`bench/report.py`, mean ± spread) · ← T24–T26 · 1–2d
