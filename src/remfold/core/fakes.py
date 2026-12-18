@@ -86,6 +86,7 @@ class FakeChat:
         *,
         temperature: float = 0.0,
         max_tokens: int | None = None,
+        json_mode: bool = False,
     ) -> ChatResult:
         text, usage = self._next(messages)
         return ChatResult(text, usage, self.model)

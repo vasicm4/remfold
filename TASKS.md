@@ -258,8 +258,15 @@ Known and left for later:
     - Episodic ingest of a ~490k-character haystack took about 50s.
     - A haystack is about 130k tokens, so dreaming over one costs about as much as a whole LoCoMo conversation. T27 has to size LongMemEval runs with that in mind.
   - ConvoMem: not done. It is optional, and with LongMemEval's cost per question on CPU it would not be run in week 4 anyway.
-- [ ] **T26 Mem0 baseline adapter** (same model and embedder) · ← T24 · ½d
+- [x] **T26 Mem0 baseline adapter** (same model and embedder) · ← T24 · ½d
   - Done when Mem0 results appear in the table
+  - Notes:
+    - `bench/mem0_setup.py`, setup `mem0`. It uses `mem0ai` 2.2.1 from a new `bench` dependency group (`uv sync --group bench`), with `fastembed` and spaCy (`en_core_web_sm`) so Mem0 gets its BM25 hybrid search and entity linking, as Remfold gets hybrid search. Mem0's own `extras` extra can't be used: it pins `langchain<1.0` and pulls in torch. CI now syncs the group.
+    - Same models: Mem0's LLM and embedder are replaced by adapters over Remfold's `LiteLLMChat` and `LiteLLMEmbedder`. Both systems therefore make the same calls: gemma4 with thinking off, the 16k context, JSON mode for extraction, and nomic-embed-text with the same document and query prefixes. Mem0 calls them synchronously from worker threads, and a bridge runs them on the main event loop. `chat()` gained `json_mode` for this; cache keys without it are unchanged.
+    - Privacy: Mem0 sends PostHog telemetry by default. `MEM0_TELEMETRY=False` is set before mem0 is imported, and the setup refuses to run if mem0 was imported with telemetry on. Its state folder moves to `<cache>/mem0`. Each run gets its own in-process Qdrant store and history database, deleted on close.
+    - Ingest: each session is added 10 turns at a time, one extraction call per batch. The two LoCoMo speakers map to user and assistant, which Mem0's extraction prompt handles explicitly (an "assistant" may be a real person). Open-source Mem0's `add` refuses a timestamp, so its prompt would date everything today (2026). The session date goes in through Mem0's supported custom-instructions hook instead, and is kept in metadata. A question sees Mem0's top 10 results, each with its session date, as in Mem0's own LoCoMo evaluation.
+    - Stats: adds, failed adds, memories, LLM calls and tokens, and ingest time.
+  - Checked live on the tiny fixture: it extracts "Ana adopted a cat named Miso" dated 9 May 2023, and scores 2/3 like the other derived setups. Mem0's extraction prompt is about 8k tokens per call, so on CPU each call costs about as much as a Remfold dream step.
 - [ ] **T27 Run the ablations and generate the report** (`bench/report.py`, mean ± spread) · ← T24–T26 · 1–2d
   - Done when one command reproduces the table
 - [ ] **T28 README:** quickstart, architecture diagram, results, "inspired by the published MemCurrent design" · ← T27 · ½d

@@ -188,6 +188,19 @@ async def test_tool_turn_parses_calls_and_caches(
     assert len(calls) == 2
 
 
+async def test_json_mode_is_sent_and_cached_apart(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    spy = ChatSpy(['{"a": 1}', "plain"])
+    monkeypatch.setattr(litellm, "acompletion", spy)
+    chat = LiteLLMChat("ollama_chat/gemma4", cache=DiskCache(tmp_path))
+    assert (await chat.chat(MSGS, json_mode=True)).text == '{"a": 1}'
+    assert spy.calls[0]["response_format"] == {"type": "json_object"}
+    assert (await chat.chat(MSGS)).text == "plain"
+    assert "response_format" not in spy.calls[1]
+    assert (await chat.chat(MSGS, json_mode=True)).cached
+
+
 async def test_fake_chat_tool_turn() -> None:
     chat = FakeChat(
         ['{"tool_calls": [{"name": "search_memory", "arguments": {"query": "q"}}]}', "DONE"]

@@ -144,6 +144,7 @@ class ChatModel(Protocol):
         *,
         temperature: float = 0.0,
         max_tokens: int | None = None,
+        json_mode: bool = False,
     ) -> ChatResult: ...
 
     async def structured[T: BaseModel](
@@ -328,11 +329,22 @@ class LiteLLMChat:
         *,
         temperature: float = 0.0,
         max_tokens: int | None = None,
+        json_mode: bool = False,
     ) -> ChatResult:
-        key = self._key("chat", messages, temperature=temperature, max_tokens=max_tokens)
+        """A plain reply. `json_mode` asks the provider for a JSON object, with no schema."""
+        params: dict[str, Any] = {"temperature": temperature, "max_tokens": max_tokens}
+        if json_mode:  # only then, so existing cache keys stay valid
+            params["json_mode"] = True
+        key = self._key("chat", messages, **params)
         if key and (hit := self.cache.get(key)) is not None:  # type: ignore[union-attr]
             return ChatResult(hit["text"], Usage(*hit["usage"]), self.model, cached=True)
-        text, usage = await self._complete(messages, temperature, max_tokens)
+        message, usage = await self._call(
+            messages,
+            temperature,
+            max_tokens,
+            response_format={"type": "json_object"} if json_mode else None,
+        )
+        text = message.content or ""
         if key:
             self.cache.set(key, {"text": text, "usage": [usage.tokens_in, usage.tokens_out]})  # type: ignore[union-attr]
         return ChatResult(text, usage, self.model)

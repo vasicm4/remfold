@@ -90,6 +90,12 @@ class FullContext:
         return self.texts[conversation.id] or "(no memories)"
 
 
+def _mem0(*args: Any, **kwargs: Any) -> MemorySetup:
+    from bench.mem0_setup import Mem0Setup  # needs the bench dependency group
+
+    return Mem0Setup(*args, **kwargs)
+
+
 def _setups() -> dict[str, Callable[..., MemorySetup]]:
     from bench import memory_setups as m
 
@@ -100,6 +106,7 @@ def _setups() -> dict[str, Callable[..., MemorySetup]]:
         "tools": m.Tools,
         "dream": m.Dream,
         "remfold": m.ToolsAndDream,
+        "mem0": _mem0,
     }
 
 

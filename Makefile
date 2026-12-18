@@ -10,7 +10,7 @@ BENCH_ARGS ?= --conversations 2 --questions 30
 .PHONY: bench test lint
 
 bench:
-	uv run python -m bench run $(BENCH) --setup $(SETUPS) --repeats $(REPEATS) $(BENCH_ARGS)
+	uv run --group bench python -m bench run $(BENCH) --setup $(SETUPS) --repeats $(REPEATS) $(BENCH_ARGS)
 
 test:
 	uv run pytest
