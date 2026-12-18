@@ -13,6 +13,7 @@ from psycopg_pool import AsyncConnectionPool
 from bench import runner
 from bench.datasets import locomo
 from bench.setups import NoMemory
+from remfold.core.db import open_pool
 from remfold.core.embed_queue import EmbeddingWorker
 from remfold.core.episodes import EpisodeStore, Role
 from remfold.core.fakes import FakeChat, FakeEmbedder
@@ -21,6 +22,8 @@ from remfold.core.llm import EmbedKind, LLMError
 from remfold.core.search import Searcher
 from remfold.dream.apply import apply_ops, parse_ops
 from remfold.dream.extract import Finding
+from remfold.dream.pipeline import Dreamer
+from remfold.dream.rollback import rollback_dream
 from remfold.dream.runs import DreamRunStore
 from remfold.dream.write import findings_to_ops
 from tests.conftest import TEST_EMBEDDING_DIM as DIM
@@ -257,3 +260,49 @@ async def test_a_failed_session_end_hook_loses_no_lines(
     assert [s.seq for s in steps] == [0, 1, 2, 3, 4]
     assert steps[0].content == "message 0\ufffd"  # NUL replaced, not lost
     assert episode.metadata["transcript_lines"] == 5
+
+
+async def test_an_unexpected_consolidate_error_fails_the_run(pool: AsyncConnectionPool) -> None:
+    episodes, files = EpisodeStore(pool), FileStore(pool)
+    episode = await episodes.open_episode(REVIEW_NS)
+    await episodes.append_step(episode.id, Role.USER, "Falcon uses Postgres 16.")
+    await episodes.close_episode(episode.id)
+    findings = {
+        "findings": [
+            {
+                "kind": "fact",
+                "statement": "Falcon uses Postgres 16",
+                "file": "projects/falcon",
+                "evidence": "s1",
+            }
+        ]
+    }
+
+    def outage(_messages: Sequence[dict]) -> str:
+        raise RuntimeError("connection reset")
+
+    with pytest.raises(RuntimeError):
+        await Dreamer(pool, FakeChat([json.dumps(findings), outage])).dream(REVIEW_NS)
+    [run] = await DreamRunStore(pool).recent(REVIEW_NS)
+    assert run.status == "failed" and run.finished_at is not None
+    assert run.error == "consolidate pass: RuntimeError: connection reset"
+    # Its extract changes were committed; they can be rolled back straight away.
+    result = await rollback_dream(files, REVIEW_NS, run.id)
+    assert result.removed == ["projects/falcon.md"]
+
+
+async def test_a_dream_returns_its_connection_to_the_pool_unchanged(migrated_url: str) -> None:
+    # One connection, so the dream's lock connection is the one checked after.
+    pool = await open_pool(migrated_url, min_size=1, max_size=1)
+    try:
+        with psycopg.connect(migrated_url, autocommit=True) as other:
+            other.execute(
+                "SELECT pg_advisory_lock(hashtextextended('remfold.dream:' || %s, 0))",
+                (REVIEW_NS,),
+            )
+            report = await Dreamer(pool, FakeChat()).dream(REVIEW_NS)
+        assert report.skipped == "another dream is running for this namespace"
+        async with pool.connection() as conn:
+            assert conn.autocommit  # as open_pool configured it
+    finally:
+        await pool.close()

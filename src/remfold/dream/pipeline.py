@@ -72,6 +72,9 @@ class Dreamer:
         """
         report = DreamReport(namespace)
         async with self.pool.connection() as lock_conn:
+            # The advisory lock is per session, so no transaction may wrap it.
+            # The connection goes back to the pool as it came.
+            autocommit = lock_conn.autocommit
             await lock_conn.set_autocommit(True)
             got = await (
                 await lock_conn.execute(
@@ -97,7 +100,7 @@ class Dreamer:
                         (namespace,),
                     )
             finally:
-                await lock_conn.set_autocommit(False)
+                await lock_conn.set_autocommit(autocommit)
         return report
 
     async def _dream(self, report: DreamReport, consolidate: bool | None) -> None:
@@ -130,6 +133,13 @@ class Dreamer:
             except LLMError as exc:
                 # The new facts are in; tidying can wait for the next dream.
                 error = f"consolidate pass failed: {exc}"
+            except Exception as exc:
+                # Anything else is a bug or an outage: record it, so the run is
+                # not left 'running' (which would also block its rollback).
+                report.run = await self.runs.finish(
+                    run.id, "failed", error=f"consolidate pass: {type(exc).__name__}: {exc}"
+                )
+                raise
         report.run = await self.runs.finish(run.id, "succeeded", error=error)
 
     async def _extract_and_apply(self, report: DreamReport, run_id: UUID) -> None:
