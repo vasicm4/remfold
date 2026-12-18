@@ -23,7 +23,7 @@ from remfold.core.search import Searcher
 from remfold.dream.apply import apply_ops, parse_ops
 from remfold.dream.extract import Finding
 from remfold.dream.pipeline import Dreamer
-from remfold.dream.rollback import rollback_dream
+from remfold.dream.rollback import RollbackConflict, rollback_dream
 from remfold.dream.runs import DreamRunStore
 from remfold.dream.write import findings_to_ops
 from tests.conftest import TEST_EMBEDDING_DIM as DIM
@@ -306,3 +306,48 @@ async def test_a_dream_returns_its_connection_to_the_pool_unchanged(migrated_url
             assert conn.autocommit  # as open_pool configured it
     finally:
         await pool.close()
+
+
+async def test_rollback_of_a_dream_that_frees_a_path_and_reuses_it(
+    pool: AsyncConnectionPool,
+) -> None:
+    files, runs = FileStore(pool), DreamRunStore(pool)
+    await files.write(REVIEW_NS, "x.md", "# X\n\n- x fact\n", reason="seed")
+    await files.write(REVIEW_NS, "y.md", "# Y\n\n- y fact\n", reason="seed")
+    run = await runs.start(REVIEW_NS)
+    proposal = parse_ops(
+        [
+            {
+                "op": "merge",
+                "sources": ["x.md", "y.md"],
+                "target": "y.md",
+                "content": "# Y\n\n- y fact\n- x fact\n",
+                "reason": "same subject",
+            },
+            {"op": "add", "path": "x.md", "content": "- brand new", "reason": "new"},
+        ]
+    )
+    await apply_ops(files, REVIEW_NS, proposal, dream_run_id=run.id, strict=True)
+    await runs.finish(run.id, "succeeded")
+
+    # Nothing changed after the dream: no conflict, and no force needed.
+    result = await rollback_dream(files, REVIEW_NS, run.id)
+    assert result.removed == ["x.md"]
+    assert sorted(result.restored) == ["x.md", "y.md"]
+    assert (await files.read(REVIEW_NS, "x.md")).content == "# X\n\n- x fact\n"
+    assert (await files.read(REVIEW_NS, "y.md")).content == "# Y\n\n- y fact\n"
+
+
+async def test_rollback_still_sees_a_path_re_created_after_the_dream(
+    pool: AsyncConnectionPool,
+) -> None:
+    files, runs = FileStore(pool), DreamRunStore(pool)
+    await files.write(REVIEW_NS, "x.md", "# X\n\n- x fact\n", reason="seed")
+    run = await runs.start(REVIEW_NS)
+    proposal = parse_ops([{"op": "delete", "path": "x.md", "reason": "stale"}])
+    await apply_ops(files, REVIEW_NS, proposal, dream_run_id=run.id, strict=True)
+    await runs.finish(run.id, "succeeded")
+    await files.write(REVIEW_NS, "x.md", "- written by the user", reason="later")
+
+    with pytest.raises(RollbackConflict, match=r"x\.md \(re-created\)"):
+        await rollback_dream(files, REVIEW_NS, run.id)
