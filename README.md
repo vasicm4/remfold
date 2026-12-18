@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/banner.svg" alt="Remfold: agent memory that dreams" width="606">
+</p>
+
 # Remfold
 
 Open-source memory for AI agents, inspired by the published MemCurrent design.
@@ -12,6 +16,10 @@ The agent reads and writes derived memory through five tools. An offline **dream
 It runs on Python and Postgres with pgvector. Agents connect through an MCP server (Claude Code and any MCP client) or a Python SDK with adapters for LangGraph, the OpenAI Agents SDK and the Claude Agent SDK. Models go through LiteLLM; the defaults are local Ollama models.
 
 > Remfold is an independent project. It is not affiliated with Databricks and is not MemCurrent; it follows the design Databricks published.
+
+<p align="center">
+  <img src="docs/demo.gif" alt="Session 1 mentions a team decision in passing; `remfold dream` writes it to memory; session 2, a new process, answers from memory" width="900">
+</p>
 
 ## Quickstart (from a clone)
 
