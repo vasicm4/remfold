@@ -4,6 +4,7 @@ reproduces one, then guards the fix."""
 import asyncio
 import json
 from collections.abc import Sequence
+from datetime import UTC, datetime
 
 import psycopg
 import pytest
@@ -15,11 +16,13 @@ from bench.setups import NoMemory
 from remfold.core.embed_queue import EmbeddingWorker
 from remfold.core.episodes import EpisodeStore, Role
 from remfold.core.fakes import FakeChat, FakeEmbedder
-from remfold.core.files import FileStore
+from remfold.core.files import FileStore, MemoryFile
 from remfold.core.llm import EmbedKind, LLMError
 from remfold.core.search import Searcher
 from remfold.dream.apply import apply_ops, parse_ops
+from remfold.dream.extract import Finding
 from remfold.dream.runs import DreamRunStore
+from remfold.dream.write import findings_to_ops
 from tests.conftest import TEST_EMBEDDING_DIM as DIM
 from tests.test_bench import FIXTURE
 
@@ -173,3 +176,41 @@ async def test_merge_keeps_entries_the_proposal_dropped(pool: AsyncConnectionPoo
     assert [f.path for f in await files.list_files(REVIEW_NS)] == ["a.md"]
     last = (await files.history(REVIEW_NS, "a.md"))[-1]
     assert last.reason == "same subject (kept 2 source entries verbatim)"
+
+
+def _memory_file(path: str, content: str) -> MemoryFile:
+    now = datetime.now(UTC)
+    return MemoryFile(1, REVIEW_NS, path, content, "", 1, now, now, None)
+
+
+def _finding(**kw: object) -> Finding:
+    base = {"kind": "fact", "statement": "x", "file": "projects/falcon.md", "evidence": "s1"}
+    return Finding.model_validate(base | kw)
+
+
+def test_a_new_fact_that_starts_like_a_known_one_is_still_added() -> None:
+    memory = [_memory_file("projects/falcon.md", "# Falcon\n\n- Deadline is May 12\n")]
+    ops = findings_to_ops(
+        [
+            _finding(statement="Deadline is May 1"),  # a different fact
+            _finding(statement="deadline is  May 12."),  # the same one
+        ],
+        memory,
+    )
+    assert [(o.op, o.content) for o in ops] == [("add", "- Deadline is May 1")]
+
+
+def test_replaces_must_be_a_whole_line() -> None:
+    memory = [_memory_file("prefs.md", "# Prefs\n\n- Uses Python 3.12 for scripts\n* Likes tea\n")]
+    ops = findings_to_ops(
+        [
+            # Part of a line: replacing it would leave ".12 for scripts" behind.
+            _finding(file="prefs.md", replaces="- Uses Python 3", statement="Uses Go 1.22"),
+            # A whole line without its marker: still an update, marker kept.
+            _finding(file="prefs.md", replaces="Likes tea", statement="- Likes coffee"),
+        ],
+        memory,
+    )
+    assert [(o.op, o.path) for o in ops] == [("update", "prefs.md"), ("add", "prefs.md")]
+    assert (ops[0].old_text, ops[0].new_text) == ("Likes tea", "Likes coffee")
+    assert ops[1].content == "- Uses Go 1.22"

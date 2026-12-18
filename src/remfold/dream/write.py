@@ -4,11 +4,14 @@ This is done in code, not by another LLM call: a finding already says what
 to remember, where, and which memory text it supersedes. So the pass costs
 nothing, and it cannot invent text the extract pass did not produce.
 
-- A finding whose `replaces` text is one line that occurs exactly once in a
-  memory file becomes an `update` of that text.
+- A finding whose `replaces` text is one whole line (its list marker may be
+  left out) that occurs exactly once in a memory file becomes an `update` of
+  that text. Part of a line is not enough: replacing it would leave the rest
+  of the old line behind.
 - Every other finding becomes an `add`. The findings for one file are
   grouped into one operation, and a new file gets a heading. An entry the
-  file already has, word for word, is skipped.
+  file already has, word for word (ignoring case, spacing and the list
+  marker), is skipped; one that only starts the same way is not.
 
 When the superseded text cannot be found, the finding is still added, and
 the consolidate pass resolves the contradiction this may leave.
@@ -17,12 +20,13 @@ the consolidate pass resolves the contradiction this may leave.
 import re
 from collections.abc import Sequence
 
+from remfold.core.chunking import chunk_markdown
 from remfold.core.files import InvalidPath, MemoryFile, normalize_path
 from remfold.core.index import is_reserved
 from remfold.dream.extract import Finding
 from remfold.dream.ops import AddOp, Operation, UpdateOp
 
-WRITE_RULES_VERSION = "write_rules_v3"
+WRITE_RULES_VERSION = "write_rules_v4"
 MAX_REASON_CHARS = 500
 FALLBACK_PATH = "notes/unsorted.md"
 
@@ -50,16 +54,37 @@ def _entry(statement: str) -> str:
     return text if text.startswith(("- ", "* ")) else f"- {text}"
 
 
-def _norm(text: str) -> str:
-    return " ".join(text.split()).lower()
+_MARKER = re.compile(r"^([-*+]|\d{1,9}[.)])\s+")
+
+
+def _key(text: str) -> str:
+    """An entry for comparison: one line, lower case, without its list marker
+    or final punctuation."""
+    return _MARKER.sub("", " ".join(text.split()).lower()).rstrip(" .;")
+
+
+def _known(content: str) -> set[str]:
+    """Keys of a file's entries: each line, and each multi-line entry whole."""
+    keys = {_key(line) for line in content.split("\n")}
+    keys |= {_key(c.text) for c in chunk_markdown(content)}
+    keys.discard("")
+    return keys
+
+
+def _whole_line(content: str, text: str) -> bool:
+    """Whether the one occurrence of `text` is a whole line, give or take
+    indentation and a list marker before it and spaces after it."""
+    pattern = r"^[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?" + re.escape(text) + r"[ \t]*$"
+    return re.search(pattern, content, re.MULTILINE) is not None
 
 
 def _find_owner(files: dict[str, str], preferred: str, text: str) -> str | None:
-    """The file where `text` occurs exactly once, trying `preferred` first."""
+    """The file where `text` occurs exactly once, as a whole line, trying
+    `preferred` first."""
     order = [preferred] + [p for p in files if p != preferred]
     for path in order:
         content = files.get(path)
-        if content is not None and content.count(text) == 1:
+        if content is not None and content.count(text) == 1 and _whole_line(content, text):
             return path
     return None
 
@@ -81,7 +106,9 @@ def findings_to_ops(findings: Sequence[Finding], memory: Sequence[MemoryFile]) -
         # entries at once is the consolidate pass's job, where it is checked.
         owner = _find_owner(files, path, old) if old and "\n" not in old else None
         if owner is not None:
-            new = _entry(finding.statement) if old.startswith(("- ", "* ")) else finding.statement
+            # The new entry keeps the old one's list marker, if `old` included it.
+            marker = m.group(0) if (m := _MARKER.match(old)) else ""
+            new = marker + _MARKER.sub("", " ".join(finding.statement.split()))
             updates.append(
                 UpdateOp(
                     op="update", path=owner, old_text=old, new_text=new, reason=_reason(finding)
@@ -94,13 +121,13 @@ def findings_to_ops(findings: Sequence[Finding], memory: Sequence[MemoryFile]) -
     ops = updates
     for path, all_findings in adds.items():
         # An entry already in the file (or repeated in this batch) is not added again.
-        known = _norm(files.get(path, ""))
+        known = _known(files.get(path, ""))
         group: list[Finding] = []
         for f in all_findings:
-            entry = _norm(_entry(f.statement))
+            entry = _key(f.statement)
             if entry not in known:
                 group.append(f)
-                known += "\n" + entry
+                known.add(entry)
         if not group:
             continue
         entries = "\n".join(_entry(f.statement) for f in group)
