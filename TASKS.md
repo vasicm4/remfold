@@ -205,10 +205,32 @@ Known and left for later:
     - Content words are now compared with stopwords dropped and crude stems. A source entry the parts still don't keep is no longer a reason to reject: it is appended verbatim to the part it shares most words with, and the version reason says so. A split can't lose a fact, and a borderline paraphrase costs a repeated line at worst.
     - Next, gemma4 copied the whole old file into both parts. consolidate_v3 says each entry goes into exactly one part.
   - Result (Dec 17): consolidate_v3 passed all three scenarios live twice in a row (about 55s per scenario on CPU), plus 2 of 2 extra split runs. **The week 3 milestone is met.**
-- [ ] **T23 Prompt iteration** on a LoCoMo subset (time-boxed) · ← T7, T21 · ½–1d
+- [x] **T23 Prompt iteration** on a LoCoMo subset (time-boxed) · ← T7, T21 · ½–1d
   - Done when derived beats episodic-only on the subset, or the gap is written down
+  - Notes: two benchmark setups in `bench/memory_setups.py`:
+    - `episodic`: the sessions stored as episodes with their real dates (`open_episode(started_at=)`); a question sees the top 10 step hits.
+    - `dream`: the same sessions, dreamed every `--dream-every` sessions (default 3). A question sees the memory files in full when they total 12k characters or less, else the index and the top 15 chunks. Dream tokens go into the results under `setup_stats`.
+  - Subset: `python -m bench run locomo --setup {episodic,dream} --conversations 1 --questions 30` (conv-26, 19 sessions, seed 0). gemma4 answers, judges and dreams, on CPU.
+
+    | Setup | Accuracy | Multi-hop | Temporal | Single-hop | Tokens in per question | Dreaming |
+    |---|---|---|---|---|---|---|
+    | episodic | 33.3% | 2/8 | 0/8 | 7/11 | 731 | – |
+    | dream, extract_v2 | 10.0% | 0/8 | 1/8 | 2/11 | 911 | 4 dreams (1 failed), 3.4k characters of memory |
+    | **dream, extract_v3** | **46.7%** | 3/8 | 3/8 | 7/11 | 3,332 | 7 dreams, 57k in / 16.5k out tokens, 31 min CPU; 11.5k characters in 2 files |
+
+  - What moved it:
+    - Episodic answers gave the session date instead of resolving "yesterday" or "last Friday" (0/8 temporal).
+    - extract_v2's memory was sparse, undated and general ("Caroline values family"), and filed by agent-style folders.
+    - extract_v3 asks for one specific fact per finding, an absolute date on every event (worked examples), `people/<name>.md` for people, and handles people talking to each other as well as user and agent.
+    - write_rules_v3 skips entries the file already has.
+    - Dream output is capped at 4,000 tokens for extract and 4,000 for consolidate. An uncapped call once ran to the 10-minute timeout.
+    - The bench setup catches up sessions a failed dream left behind.
+  - Caveats: 30 questions from one conversation, with gemma4 judging itself. Treat this as a direction, not a result; T24 does the real runs (more conversations, 3 repeats, a stronger judge). Derived memory costs about 4.5× episodic's input tokens per question here, because the whole 11.5k-character memory is shown. Full context would be about 25k tokens. Dreaming is slow on CPU: about 1.6 minutes per session.
+  - The T22 scenarios were re-recorded with extract_v3 and pass live.
 
 **M3:** the metric change, the split and the merge are all correct after one dream.
+
+**M3:** ✅ Met on Dec 18. The three scenarios pass live after one dream (T22). On the LoCoMo subset, derived memory from dreaming beats episodic only: 46.7% against 33.3% (T23).
 
 ## Week 4: Benchmark, docs and release (M4)
 

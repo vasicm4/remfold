@@ -1,8 +1,9 @@
 """Memory setups under test. Each one ingests a conversation, then supplies
 the memory text the answering model sees for each question.
 
-Only the no-memory floor exists so far; the ablation setups (full context,
-episodic, derived, Remfold, Mem0) arrive with task 24.
+Setups: the no-memory floor, episodic only (E) and derived memory from
+dreaming (D-dream), in bench/memory_setups.py. The other ablation setups
+(full context, D-tools, D-both, Remfold, Mem0) arrive with task 24.
 """
 
 from typing import Protocol
@@ -32,4 +33,10 @@ class NoMemory:
         return "(no memories)"
 
 
-SETUPS: dict[str, type[MemorySetup]] = {"none": NoMemory}
+def _setups() -> dict[str, type[MemorySetup]]:
+    from bench.memory_setups import Dream, Episodic
+
+    return {"none": NoMemory, "episodic": Episodic, "dream": Dream}
+
+
+SETUPS: dict[str, type[MemorySetup]] = _setups()

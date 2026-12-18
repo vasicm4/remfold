@@ -19,6 +19,7 @@ from remfold.dream.ops import AddOp, MergeOp, Operation, OperationList, SplitOp,
 CONSOLIDATE_PROMPT_VERSION = "consolidate_v3"
 SPLIT_CHARS = 4_000
 MAX_OPS = 20
+MAX_OUTPUT_TOKENS = 4_000
 
 
 def needs_consolidation(
@@ -82,5 +83,5 @@ async def propose_consolidation(
     messages = consolidate_messages(
         memory, render_changes(applied), split_chars=split_chars, max_ops=max_ops
     )
-    result = await chat.structured(messages, OperationList, retries=2)
+    result = await chat.structured(messages, OperationList, retries=2, max_tokens=MAX_OUTPUT_TOKENS)
     return ConsolidateProposal(result.value.ops[:max_ops], result.usage)

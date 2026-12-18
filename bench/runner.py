@@ -164,9 +164,15 @@ async def run(
             )
         return record
 
-    for conv in chosen:
-        await setup.ingest(conv)
-        result.records += await asyncio.gather(*(one(conv, q) for q in conv.questions))
+    try:
+        for conv in chosen:
+            await setup.ingest(conv)
+            result.records += await asyncio.gather(*(one(conv, q) for q in conv.questions))
+    finally:
+        if close := getattr(setup, "close", None):
+            await close()
+    if stats := getattr(setup, "stats", None):
+        result.config["setup_stats"] = stats
     if progress and total:
         print(file=sys.stderr)
     return result

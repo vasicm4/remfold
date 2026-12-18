@@ -166,3 +166,16 @@ def test_a_multi_entry_replaces_is_added_not_applied() -> None:
     two_lines = "- Falcon is the user's checkout-latency project at Acme.\n" + OLD
     [op] = findings_to_ops([finding(file="projects/falcon.md", replaces=two_lines)], memory)
     assert op.op == "add"  # restructuring is left to the consolidate pass
+
+
+def test_entries_already_in_the_file_are_not_added_again() -> None:
+    memory = [memory_file("preferences/writing.md", "# Writing\n\n- Use short sentences.\n")]
+    ops = findings_to_ops(
+        [
+            finding(statement="use  short sentences."),  # same entry, other spacing and case
+            finding(statement="Avoid jargon."),
+            finding(statement="Avoid jargon."),
+        ],
+        memory,
+    )
+    assert [(o.op, o.content) for o in ops] == [("add", "- Avoid jargon.")]

@@ -37,6 +37,9 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--concurrency", type=positive_int, default=1, help="questions answered at once")
     r.add_argument("--judge-model", help="LiteLLM model for the judge (default: the LLM model)")
     r.add_argument("--out", type=Path, default=RESULTS_DIR, help="where to write the JSON results")
+    r.add_argument(
+        "--dream-every", type=positive_int, default=3, help="dream setup: sessions per dream"
+    )
     return parser
 
 
@@ -55,11 +58,14 @@ def main(argv: list[str] | None = None) -> int:
         else answer_model
     )
     subset = runner.Subset(args.conversations, args.questions, args.seed)
+    setup = SETUPS[args.setup]()
+    if hasattr(setup, "dream_every"):
+        setup.dream_every = args.dream_every
     result = asyncio.run(
         runner.run(
             args.benchmark,
             dataset.load(),
-            SETUPS[args.setup](),
+            setup,
             answer_model=answer_model,
             judge_model=judge_model,
             subset=subset,
@@ -67,6 +73,8 @@ def main(argv: list[str] | None = None) -> int:
             extra_config={
                 "embedding_model": settings.embedding_model,
                 "ollama_think": settings.ollama_think,
+                "dream_model": settings.dream_model,
+                "dream_every": getattr(setup, "dream_every", None),
             },
         )
     )

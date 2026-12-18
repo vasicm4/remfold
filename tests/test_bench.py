@@ -154,3 +154,76 @@ def test_cli_parses_a_subset_run() -> None:
         1,
         20,
     )
+
+
+# ---------------------------------------------------------------- Remfold setups
+
+
+def locomo_conversation():  # noqa: ANN201
+    from bench.data import Conversation, Question, Session, Turn
+
+    sessions = (
+        Session(
+            1,
+            "1:56 pm on 8 May, 2023",
+            (
+                Turn("D1:1", "Caroline", "I went to the LGBTQ support group yesterday."),
+                Turn("D1:2", "Melanie", "That's great! I painted a sunrise last week."),
+            ),
+        ),
+        Session(
+            2,
+            "10:37 am on 27 June, 2023",
+            (Turn("D2:1", "Caroline", "I'm researching adoption agencies now."),),
+        ),
+    )
+    q = Question("q1", "When did Caroline go to the support group?", "7 May 2023", "2")
+    return Conversation("conv-x", ("Caroline", "Melanie"), sessions, (q,))
+
+
+def test_session_dates_parse() -> None:
+    from bench.memory_setups import session_start
+
+    conv = locomo_conversation()
+    assert session_start(conv.sessions[0]).isoformat() == "2023-05-08T13:56:00+00:00"
+    assert session_start(conv.sessions[1]).isoformat() == "2023-06-27T10:37:00+00:00"
+
+
+async def test_episodic_and_dream_setups(pool, monkeypatch) -> None:  # noqa: ANN001
+    import json
+
+    from bench.memory_setups import Dream, Episodic
+    from remfold.core.fakes import FakeChat, FakeEmbedder
+    from remfold.sdk.client import Remfold
+    from tests.conftest import TEST_EMBEDDING_DIM
+
+    conv = locomo_conversation()
+    memory = Remfold(pool, FakeEmbedder(TEST_EMBEDDING_DIM), run_worker=False)
+
+    episodic = Episodic()
+    episodic.memory = memory
+    await episodic.ingest(conv)
+    context = await episodic.context(conv, conv.questions[0])
+    assert "[1:56 pm on 8 May, 2023] Caroline: I went to the LGBTQ support group" in context
+    ns = episodic.namespaces["conv-x"]
+    eps = await memory.episodes.undreamed(ns)
+    assert [e.started_at.date().isoformat() for e in eps] == ["2023-05-08", "2023-06-27"]
+
+    finding = {
+        "kind": "event",
+        "statement": "Caroline went to an LGBTQ support group on 2023-05-07.",
+        "file": "people/caroline.md",
+        "evidence": "session 2023-05-08",
+    }
+    chat = FakeChat([json.dumps({"findings": [finding]}), '{"ops": []}'])
+    monkeypatch.setattr("remfold.sdk.client.get_chat_model", lambda *a, **k: chat)
+    dream = Dream()
+    dream.memory = memory
+    dream.dream_every = 5
+    await dream.ingest(conv)  # both sessions in one dream
+    assert dream.stats["conv-x"]["dreams"] == 1 and dream.stats["conv-x"]["files"] == 1
+    assert "session 2 " not in chat.calls[0][1]["content"]
+    assert "2023-05-08 13:56 UTC" in chat.calls[0][1]["content"]
+    context = await dream.context(conv, conv.questions[0])
+    assert context.startswith("## people/caroline.md\n# Caroline")
+    assert "2023-05-07" in context

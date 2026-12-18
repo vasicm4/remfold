@@ -10,7 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from remfold.core.llm import ChatModel, Usage
 from remfold.dream.context import SessionUnit, load_prompt
 
-EXTRACT_PROMPT_VERSION = "extract_v2"
+EXTRACT_PROMPT_VERSION = "extract_v3"
+MAX_OUTPUT_TOKENS = 4_000  # a runaway reply fails fast instead of running to the timeout
 
 
 Kind = Literal["preference", "fact", "event", "decision", "correction", "workflow"]
@@ -78,7 +79,9 @@ async def extract(
     findings: list[Finding] = []
     usage = Usage()
     for batch in batches:
-        result = await chat.structured(extract_messages(memory, batch), Findings, retries=2)
+        result = await chat.structured(
+            extract_messages(memory, batch), Findings, retries=2, max_tokens=MAX_OUTPUT_TOKENS
+        )
         findings += result.value.findings
         usage += result.usage
     return ExtractResult(findings, usage, len(batches))

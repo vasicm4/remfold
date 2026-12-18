@@ -7,7 +7,8 @@ nothing, and it cannot invent text the extract pass did not produce.
 - A finding whose `replaces` text is one line that occurs exactly once in a
   memory file becomes an `update` of that text.
 - Every other finding becomes an `add`. The findings for one file are
-  grouped into one operation, and a new file gets a heading.
+  grouped into one operation, and a new file gets a heading. An entry the
+  file already has, word for word, is skipped.
 
 When the superseded text cannot be found, the finding is still added, and
 the consolidate pass resolves the contradiction this may leave.
@@ -21,7 +22,7 @@ from remfold.core.index import is_reserved
 from remfold.dream.extract import Finding
 from remfold.dream.ops import AddOp, Operation, UpdateOp
 
-WRITE_RULES_VERSION = "write_rules_v2"
+WRITE_RULES_VERSION = "write_rules_v3"
 MAX_REASON_CHARS = 500
 FALLBACK_PATH = "notes/unsorted.md"
 
@@ -47,6 +48,10 @@ def _title(path: str) -> str:
 def _entry(statement: str) -> str:
     text = " ".join(statement.split())
     return text if text.startswith(("- ", "* ")) else f"- {text}"
+
+
+def _norm(text: str) -> str:
+    return " ".join(text.split()).lower()
 
 
 def _find_owner(files: dict[str, str], preferred: str, text: str) -> str | None:
@@ -87,7 +92,17 @@ def findings_to_ops(findings: Sequence[Finding], memory: Sequence[MemoryFile]) -
         adds.setdefault(path, []).append(finding)
 
     ops = updates
-    for path, group in adds.items():
+    for path, all_findings in adds.items():
+        # An entry already in the file (or repeated in this batch) is not added again.
+        known = _norm(files.get(path, ""))
+        group: list[Finding] = []
+        for f in all_findings:
+            entry = _norm(_entry(f.statement))
+            if entry not in known:
+                group.append(f)
+                known += "\n" + entry
+        if not group:
+            continue
         entries = "\n".join(_entry(f.statement) for f in group)
         content = entries if path in files else f"# {_title(path)}\n\n{entries}"
         reason = (

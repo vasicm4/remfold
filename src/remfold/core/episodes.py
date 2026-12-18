@@ -116,14 +116,22 @@ class EpisodeStore:
         self.pool = pool
         self.on_append = on_append
 
-    async def open_episode(self, namespace: str, metadata: dict[str, Any] | None = None) -> Episode:
+    async def open_episode(
+        self,
+        namespace: str,
+        metadata: dict[str, Any] | None = None,
+        *,
+        started_at: datetime | None = None,
+    ) -> Episode:
+        """Start a session. `started_at` backdates it, for importing past
+        conversations: dreaming dates what it learns from the session start."""
         _check_namespace(namespace)
         async with self.pool.connection() as conn:
             cur = conn.cursor(row_factory=class_row(Episode))
             await cur.execute(
-                f"INSERT INTO episodes (namespace, metadata) VALUES (%s, %s) "
-                f"RETURNING {_EPISODE_COLS}",
-                (namespace, Jsonb(metadata or {})),
+                f"INSERT INTO episodes (namespace, metadata, started_at) "
+                f"VALUES (%s, %s, coalesce(%s, now())) RETURNING {_EPISODE_COLS}",
+                (namespace, Jsonb(metadata or {}), started_at),
             )
             episode = await cur.fetchone()
         assert episode is not None
