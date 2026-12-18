@@ -281,8 +281,12 @@ Known and left for later:
   - Done when a fresh clone gets through the quickstart
   - Notes: rewritten around a quickstart from a clone, a mermaid diagram of agents → tools/plugin/dreamer → Postgres, the LoCoMo results table with its caveats, and how to reproduce them on Mistral. States that Remfold is independent and "inspired by the published MemCurrent design".
   - Checked in a fresh `git clone` of this repository, on the default local models (gemma4, nomic-embed-text), with its own compose project on another port: `uv sync --all-extras`, `docker compose up`, `remfold init`, both example sessions, `dream` and `inspect` all worked. Session 1 saved the rule; session 2, a new process, said it would save the script to `./scratch/`; the dream applied 2 operations with none rejected. Each step took 45s–1m40s on CPU.
-- [ ] **T29 Blog-style write-up** · ← T27 · 1d
+- [x] **T29 Blog-style write-up** · ← T27 · 1d
   - Done when the draft is finished
+  - Notes: `docs/writeup.md` covers the design, how it is built, what building it taught, the evaluation and where it differs from Databricks' numbers.
+  - It discloses that the dream prompt was tuned on conv-26's 30 questions (T23), which are half of the evaluation subset. Split by conversation, Remfold leads by about 5 points on the held-out conv-30 (80.0% against 75.6% for the Ceiling and 74.4% for E and Mem0), not 8.
+  - Differences from Databricks: online tools beat dreaming here (LoCoMo rewards coverage of facts said once, and the benchmark's tool agent takes notes after every session), episodic search is much stronger (62.2% against their 35.8%), and adding it to the files helps more (+11 points against +2.3). One result matches: memory reaches full-context accuracy with about a tenth of the tokens.
+  - Next for dreaming, from this: smaller batches or one extraction per session, so it keeps more detail.
 - [ ] **T30 Release:** PyPI trusted publishing, tag `v0.1.0`, smoke test in a clean venv · ← T28 · ½d
   - Done when v0.1.0 is on PyPI
 
