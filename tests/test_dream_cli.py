@@ -187,6 +187,11 @@ def test_cli_dream_inspect_rollback_export(cli_env, capsys: pytest.CaptureFixtur
     assert "[apply 0] add projects/atlas.md" in out
     assert "[consolidate 0] split projects/atlas.md" in out
 
+    assert main(["inspect", "--dream", "last"]) == 0
+    assert "[apply 0] add projects/atlas.md" in capsys.readouterr().out
+    assert main(["inspect", "--namespace", "nobody", "--dream", "last"]) == 1
+    assert "No dreams yet in namespace nobody" in capsys.readouterr().out
+
     assert main(["inspect", "projects/atlas-ingest.md"]) == 0
     assert f"split    by dream (dream {run_id}): session 2026-12-17" in capsys.readouterr().out
 

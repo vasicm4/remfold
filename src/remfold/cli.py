@@ -7,6 +7,7 @@ import argparse
 import sys
 
 from remfold import __version__
+from remfold.banner import print_banner
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -62,7 +63,9 @@ def build_parser() -> argparse.ArgumentParser:
     inspect = sub.add_parser("inspect", help="show memory, a file's history, or a dream")
     _ns_arg(inspect)
     inspect.add_argument("path", nargs="?", help="a memory file: its text and history")
-    inspect.add_argument("--dream", metavar="ID", help="one dream: its operations and reasons")
+    inspect.add_argument(
+        "--dream", metavar="ID", help="one dream: its operations and reasons; 'last' for the latest"
+    )
     inspect.set_defaults(func=_cmd_inspect)
 
     rollback = sub.add_parser("rollback", help="undo a dream")
@@ -250,7 +253,13 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         try:
             runs = DreamRunStore(memory.pool)
             ns = _namespace(args)
-            if args.dream:
+            if args.dream == "last":
+                latest = await runs.recent(ns, 1)
+                if not latest:
+                    print(f"No dreams yet in namespace {ns}.")
+                    return 1
+                print(dream_view(latest[0]))
+            elif args.dream:
                 run = await runs.get(_uuid(args.dream))
                 print(dream_view(run))
             elif args.path:
@@ -333,6 +342,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
     except psycopg.OperationalError as exc:
         print(f"remfold init: cannot connect to the database: {exc}", file=sys.stderr)
         return 1
+    if sys.stdout.isatty():
+        print_banner(sys.stdout)
     if applied:
         print(f"Applied {len(applied)} migration(s): {', '.join(applied)}")
     else:
@@ -344,6 +355,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command is None:
+        print_banner(sys.stdout)
         parser.print_help()
         return 0
     return args.func(args)
