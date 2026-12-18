@@ -14,7 +14,7 @@ from typing import Any
 from bench.data import Conversation, Question
 from bench.judge import judge
 from bench.metrics import summarize, summarize_by_category, token_f1
-from bench.prompts import load_prompt
+from bench.prompts import Prompt, load_prompt
 from bench.setups import MemorySetup
 from remfold.core.llm import ChatModel
 
@@ -65,16 +65,26 @@ class RunResult:
         }
 
 
+def _question_fields(conv: Conversation, question: Question) -> dict[str, Any]:
+    return {
+        "id": question.id,
+        "conversation": conv.id,
+        "category": question.category,
+        "question": question.question,
+        "gold": question.answer,
+    }
+
+
 async def _answer_one(
     conv: Conversation,
     question: Question,
     setup: MemorySetup,
+    view: str,
     answer_model: ChatModel,
-    judge_model: ChatModel,
+    answer_prompt: Prompt,
 ) -> dict[str, Any]:
-    answer_prompt, judge_prompt = load_prompt(ANSWER_PROMPT), load_prompt(JUDGE_PROMPT)
     start = time.perf_counter()
-    context = await setup.context(conv, question)
+    context = await setup.context(conv, question, view)
     reply = await answer_model.chat(
         [
             {
@@ -88,26 +98,30 @@ async def _answer_one(
     )
     latency = time.perf_counter() - start
     answer = reply.text.strip()
-    verdict, judge_usage = await judge(
-        judge_model, judge_prompt, question.question, question.answer, answer
-    )
     return {
-        "id": question.id,
-        "conversation": conv.id,
-        "category": question.category,
-        "question": question.question,
-        "gold": question.answer,
+        **_question_fields(conv, question),
         "answer": answer,
-        "correct": verdict.verdict == "CORRECT",
-        "judge_reasoning": verdict.reasoning,
         "f1": round(token_f1(answer, question.answer), 4),
         "context": context,
         "answer_tokens_in": reply.usage.tokens_in,
         "answer_tokens_out": reply.usage.tokens_out,
-        "judge_tokens_in": judge_usage.tokens_in,
-        "judge_tokens_out": judge_usage.tokens_out,
         "latency_s": round(latency, 3),
         "answer_cached": reply.cached,
+    }
+
+
+async def _judge_one(
+    record: dict[str, Any], judge_model: ChatModel, judge_prompt: Prompt
+) -> dict[str, Any]:
+    verdict, usage = await judge(
+        judge_model, judge_prompt, record["question"], record["gold"], record["answer"]
+    )
+    return {
+        **record,
+        "correct": verdict.verdict == "CORRECT",
+        "judge_reasoning": verdict.reasoning,
+        "judge_tokens_in": usage.tokens_in,
+        "judge_tokens_out": usage.tokens_out,
     }
 
 
@@ -122,66 +136,102 @@ async def run(
     concurrency: int = 1,
     extra_config: dict[str, Any] | None = None,
     progress: bool = True,
-) -> RunResult:
-    chosen = subset.apply(conversations)
-    total = sum(len(c.questions) for c in chosen)
-    result = RunResult(
-        benchmark,
-        setup.name,
-        {
-            "answer_model": answer_model.model,
-            "judge_model": judge_model.model,
-            "prompts": {p: load_prompt(p).sha for p in (ANSWER_PROMPT, JUDGE_PROMPT)},
-            "subset": asdict(subset),
-            "conversations": [c.id for c in chosen],
-            "concurrency": concurrency,
-            **(extra_config or {}),
-        },
-    )
-    gate = asyncio.Semaphore(concurrency)
-    done = correct = 0
+    answer_prompt: str = ANSWER_PROMPT,
+    judge_prompt: str = JUDGE_PROMPT,
+) -> list[RunResult]:
+    """Ingest each conversation, answer its questions under every view of
+    `setup`, then judge them. Returns one result per view.
 
-    async def one(conv: Conversation, q: Question) -> dict[str, Any]:
-        nonlocal done, correct
-        async with gate:
-            try:
-                record = await _answer_one(conv, q, setup, answer_model, judge_model)
-            except Exception as exc:  # one failed call must not end a long run
-                record = {
-                    "id": q.id,
-                    "conversation": conv.id,
-                    "category": q.category,
-                    "question": q.question,
-                    "gold": q.answer,
-                    "correct": False,
-                    "error": f"{type(exc).__name__}: {exc}",
-                }
-        done += 1
-        correct += record["correct"]
+    Each conversation's answers all come before its judging, so a long
+    prompt shared by its questions (the full-context ceiling) stays in the
+    model server's prompt cache.
+    """
+    chosen = subset.apply(conversations)
+    views = tuple(setup.views)
+    prompts = {"answer": load_prompt(answer_prompt), "judge": load_prompt(judge_prompt)}
+    config = {
+        "setup": setup.name,
+        "answer_model": answer_model.model,
+        "judge_model": judge_model.model,
+        "prompts": {p.name: p.sha for p in prompts.values()},
+        "subset": asdict(subset),
+        "conversations": [c.id for c in chosen],
+        "concurrency": concurrency,
+        **(extra_config or {}),
+    }
+    results = {v: RunResult(benchmark, v, {**config, "view": v}) for v in views}
+    total = sum(len(c.questions) for c in chosen) * len(views)
+    gate = asyncio.Semaphore(concurrency)
+    answered = judged = correct = 0
+
+    def show() -> None:
         if progress:
             print(
-                f"\r{done}/{total} answered, {correct} correct", end="", file=sys.stderr, flush=True
+                f"\r{answered}/{total} answered, {judged} judged, {correct} correct",
+                end="",
+                file=sys.stderr,
+                flush=True,
             )
+
+    async def answer(conv: Conversation, q: Question, view: str) -> dict[str, Any]:
+        nonlocal answered
+        async with gate:
+            try:
+                record = await _answer_one(conv, q, setup, view, answer_model, prompts["answer"])
+            except Exception as exc:  # one failed call must not end a long run
+                record = {**_question_fields(conv, q), "error": f"{type(exc).__name__}: {exc}"}
+        answered += 1
+        show()
         return record
 
+    async def grade(record: dict[str, Any]) -> dict[str, Any]:
+        nonlocal judged, correct
+        if record.get("error"):
+            record = {**record, "correct": False}
+        else:
+            async with gate:
+                try:
+                    record = await _judge_one(record, judge_model, prompts["judge"])
+                except Exception as exc:
+                    record = {**record, "correct": False, "error": f"judge: {exc}"}
+        judged += 1
+        correct += record["correct"]
+        show()
+        return record
+
+    ingest_seconds: dict[str, float] = {}
     try:
         for conv in chosen:
+            start = time.perf_counter()
             await setup.ingest(conv)
-            result.records += await asyncio.gather(*(one(conv, q) for q in conv.questions))
+            ingest_seconds[conv.id] = round(time.perf_counter() - start, 1)
+            pairs = [(q, v) for q in conv.questions for v in views]
+            answers = await asyncio.gather(*(answer(conv, q, v) for q, v in pairs))
+            graded = await asyncio.gather(*(grade(r) for r in answers))
+            for (_, view), record in zip(pairs, graded, strict=True):
+                results[view].records.append(record)
     finally:
         if close := getattr(setup, "close", None):
             await close()
-    if stats := getattr(setup, "stats", None):
-        result.config["setup_stats"] = stats
+    stats = getattr(setup, "stats", None) or {}
+    for result in results.values():
+        result.config["ingest_seconds"] = ingest_seconds
+        if stats:
+            result.config["setup_stats"] = stats
     if progress and total:
         print(file=sys.stderr)
-    return result
+    return list(results.values())
 
 
 def write_results(result: RunResult, out_dir: Path) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.fromisoformat(result.created_at).strftime("%Y%m%dT%H%M%SZ")
-    path = out_dir / f"{stamp}-{result.benchmark}-{result.setup}.json"
+    group = result.config.get("group")
+    repeat = result.config.get("repeat")
+    name = f"{group or stamp}-{result.benchmark}-{result.setup}"
+    if repeat is not None:
+        name += f"-r{repeat}"
+    path = out_dir / f"{name}.json"
     path.write_text(json.dumps(result.to_json(), indent=2, ensure_ascii=False) + "\n", "utf-8")
     return path
 

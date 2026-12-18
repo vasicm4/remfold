@@ -98,7 +98,7 @@ async def test_one_failed_llm_call_does_not_abort_a_benchmark_run() -> None:
         return "Miso"
 
     verdict = json.dumps({"reasoning": "ok", "verdict": "CORRECT"})
-    result = await runner.run(
+    [result] = await runner.run(
         "locomo",
         convs,
         NoMemory(),

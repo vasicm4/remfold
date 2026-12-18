@@ -153,6 +153,52 @@ async def test_chat_caches_only_at_temperature_zero(
     assert (await chat.chat(MSGS, temperature=0.7)).text == "three"
 
 
+async def test_tool_turn_parses_calls_and_caches(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    async def spy(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        call = SimpleNamespace(
+            id="c1",
+            function=SimpleNamespace(name="add_memory", arguments='{"path": "a.md"}'),
+        )
+        bad = SimpleNamespace(id="c2", function=SimpleNamespace(name="x", arguments="not json"))
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[call, bad]))],
+            usage=SimpleNamespace(prompt_tokens=7, completion_tokens=3),
+        )
+
+    monkeypatch.setattr(litellm, "acompletion", spy)
+    chat = LiteLLMChat("ollama_chat/gemma4", cache=DiskCache(tmp_path))
+    tools = [{"type": "function", "function": {"name": "add_memory", "parameters": {}}}]
+    turn = await chat.tool_turn(MSGS, tools)
+    assert calls[0]["tools"] == tools and not turn.cached
+    first, second = turn.tool_calls
+    assert (first.id, first.name, first.arguments) == ("c1", "add_memory", {"path": "a.md"})
+    assert second.arguments is None and second.raw_arguments == "not json"
+    msg = turn.message()
+    assert msg["role"] == "assistant" and msg["tool_calls"][0]["function"]["name"] == "add_memory"
+
+    again = await chat.tool_turn(MSGS, tools)
+    assert again.cached and again.tool_calls == turn.tool_calls and len(calls) == 1
+    # Different tools are a different request.
+    await chat.tool_turn(MSGS, [])
+    assert len(calls) == 2
+
+
+async def test_fake_chat_tool_turn() -> None:
+    chat = FakeChat(
+        ['{"tool_calls": [{"name": "search_memory", "arguments": {"query": "q"}}]}', "DONE"]
+    )
+    turn = await chat.tool_turn(MSGS, [])
+    assert turn.tool_calls[0].name == "search_memory" and turn.tool_calls[0].arguments == {
+        "query": "q"
+    }
+    assert (await chat.tool_turn(MSGS, [])).text == "DONE"
+
+
 async def test_structured_repairs_bad_json_once(monkeypatch: pytest.MonkeyPatch) -> None:
     good = json.dumps({"subject": "scripts", "preference": "not in /tmp"})
     spy = ChatSpy(['{"subject": "scripts"}', f"```json\n{good}\n```"])

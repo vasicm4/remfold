@@ -5,6 +5,7 @@ so tests can swap in the fakes from `remfold.core.fakes` and experiments can
 swap models through settings alone. The defaults are local Ollama models.
 """
 
+import json
 import os
 import re
 from collections.abc import Sequence
@@ -67,6 +68,64 @@ class StructuredResult[T: BaseModel]:
     cached: bool = False
 
 
+@dataclass(frozen=True)
+class ToolCall:
+    """One function call the model asked for. `arguments` is None when the
+    model's arguments were not a JSON object; `raw_arguments` keeps them."""
+
+    id: str
+    name: str
+    arguments: dict[str, Any] | None
+    raw_arguments: str = ""
+
+
+@dataclass(frozen=True)
+class ToolTurn:
+    """One model turn in a tool loop: text, the calls it asked for, or both."""
+
+    text: str
+    tool_calls: tuple[ToolCall, ...]
+    usage: Usage
+    model: str
+    cached: bool = False
+
+    def message(self) -> Message:
+        """This turn as an assistant message, to send back with the tool results."""
+        msg: Message = {"role": "assistant", "content": self.text}
+        if self.tool_calls:
+            msg["tool_calls"] = [
+                {
+                    "id": c.id,
+                    "type": "function",
+                    "function": {"name": c.name, "arguments": c.raw_arguments},
+                }
+                for c in self.tool_calls
+            ]
+        return msg
+
+
+def parse_tool_calls(raw: Sequence[dict[str, Any]]) -> tuple[ToolCall, ...]:
+    """Tool calls from OpenAI-format dicts ({id, function: {name, arguments}})."""
+    calls = []
+    for n, item in enumerate(raw):
+        fn = item.get("function") or {}
+        args = fn.get("arguments")
+        text = args if isinstance(args, str) else json.dumps(args or {})
+        try:
+            parsed = json.loads(text) if text.strip() else {}
+        except json.JSONDecodeError:
+            parsed = None
+        calls.append(
+            ToolCall(
+                str(item.get("id") or f"call_{n}"),
+                str(fn.get("name") or ""),
+                parsed if isinstance(parsed, dict) else None,
+                text,
+            )
+        )
+    return tuple(calls)
+
+
 class Embedder(Protocol):
     model: str
     dim: int
@@ -96,6 +155,19 @@ class ChatModel(Protocol):
         max_tokens: int | None = None,
         retries: int = 1,
     ) -> StructuredResult[T]: ...
+
+
+class ToolChatModel(ChatModel, Protocol):
+    """A chat model that can also call functions (tools)."""
+
+    async def tool_turn(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[dict[str, Any]],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+    ) -> ToolTurn: ...
 
 
 # ---------------------------------------------------------------- embeddings
@@ -209,6 +281,30 @@ class LiteLLMChat:
                 kwargs["num_ctx"] = self.ollama_num_ctx
         return kwargs
 
+    async def _call(
+        self,
+        messages: Sequence[Message],
+        temperature: float,
+        max_tokens: int | None,
+        **extra: Any,
+    ) -> tuple[Any, Usage]:
+        litellm = _import_litellm()
+
+        kwargs = self._provider_kwargs()
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+        kwargs.update({k: v for k, v in extra.items() if v is not None})
+        try:
+            resp = await litellm.acompletion(
+                model=self.model, messages=list(messages), temperature=temperature, **kwargs
+            )
+        except Exception as exc:
+            raise LLMError(f"chat call to {self.model} failed: {exc}") from exc
+        usage = getattr(resp, "usage", None)
+        return resp.choices[0].message, Usage(
+            getattr(usage, "prompt_tokens", 0) or 0, getattr(usage, "completion_tokens", 0) or 0
+        )
+
     async def _complete(
         self,
         messages: Sequence[Message],
@@ -216,24 +312,10 @@ class LiteLLMChat:
         max_tokens: int | None,
         response_format: type[BaseModel] | None = None,
     ) -> tuple[str, Usage]:
-        litellm = _import_litellm()
-
-        kwargs = self._provider_kwargs()
-        if max_tokens is not None:
-            kwargs["max_tokens"] = max_tokens
-        if response_format is not None:
-            kwargs["response_format"] = response_format
-        try:
-            resp = await litellm.acompletion(
-                model=self.model, messages=list(messages), temperature=temperature, **kwargs
-            )
-        except Exception as exc:
-            raise LLMError(f"chat call to {self.model} failed: {exc}") from exc
-        text = resp.choices[0].message.content or ""
-        usage = getattr(resp, "usage", None)
-        return text, Usage(
-            getattr(usage, "prompt_tokens", 0) or 0, getattr(usage, "completion_tokens", 0) or 0
+        message, usage = await self._call(
+            messages, temperature, max_tokens, response_format=response_format
         )
+        return message.content or "", usage
 
     def _key(self, kind: str, messages: Sequence[Message], **params: Any) -> str | None:
         if self.cache is None or params.get("temperature") != 0:
@@ -254,6 +336,44 @@ class LiteLLMChat:
         if key:
             self.cache.set(key, {"text": text, "usage": [usage.tokens_in, usage.tokens_out]})  # type: ignore[union-attr]
         return ChatResult(text, usage, self.model)
+
+    async def tool_turn(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[dict[str, Any]],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+    ) -> ToolTurn:
+        """One turn with function calling: `tools` are OpenAI-format definitions."""
+        key = self._key(
+            "tools", messages, temperature=temperature, max_tokens=max_tokens, tools=list(tools)
+        )
+        if key and (hit := self.cache.get(key)) is not None:  # type: ignore[union-attr]
+            calls = parse_tool_calls(hit["tool_calls"])
+            return ToolTurn(hit["text"], calls, Usage(*hit["usage"]), self.model, cached=True)
+        message, usage = await self._call(messages, temperature, max_tokens, tools=list(tools))
+        raw_calls = [
+            {
+                "id": getattr(c, "id", None),
+                "function": {
+                    "name": getattr(c.function, "name", None),
+                    "arguments": getattr(c.function, "arguments", None),
+                },
+            }
+            for c in (getattr(message, "tool_calls", None) or [])
+        ]
+        turn = ToolTurn(message.content or "", parse_tool_calls(raw_calls), usage, self.model)
+        if key:
+            self.cache.set(  # type: ignore[union-attr]
+                key,
+                {
+                    "text": turn.text,
+                    "tool_calls": turn.message().get("tool_calls", []),
+                    "usage": [usage.tokens_in, usage.tokens_out],
+                },
+            )
+        return turn
 
     async def structured[T: BaseModel](
         self,

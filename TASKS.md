@@ -234,8 +234,18 @@ Known and left for later:
 
 ## Week 4: Benchmark, docs and release (M4)
 
-- [ ] **T24 Ablation runners:** Floor, Ceiling, E, D-tools, D-dream, D-both, Remfold, Mem0; ingest conversations as episodes; accuracy, tokens, latency, dream cost; 3 repeats · ← T7, T21 · 1½d
+- [x] **T24 Ablation runners:** Floor, Ceiling, E, D-tools, D-dream, D-both, Remfold, Mem0; ingest conversations as episodes; accuracy, tokens, latency, dream cost; 3 repeats · ← T7, T21 · 1½d
   - Done when `make bench BENCH=locomo` runs every setup
+  - Notes:
+    - Setups (`bench/setups.py`, `bench/memory_setups.py`): `none` (Floor), `full` (Ceiling), `episodic` (E), `tools` (D-tools), `dream` (D-dream) and `remfold`. A setup can answer under several *views*: `remfold` ingests once (tool agent plus dreaming) and reports `both` (D-both, memory files only) and `remfold` (the full system, memory files plus the top 10 episodic hits). D-both and Remfold differ only in what the model sees, so sharing the ingest halves the most expensive runs. Mem0 arrives in T26.
+    - Every Remfold setup logs each session as a dated episode, in order. D-tools, from the gap list: after each session a tool-calling agent (the answer model) gets the session prompt (`memory.md` and short files) and the dated transcript, and saves facts through the real five tools (`changed_by=agent`), for up to 6 turns. Prompt: `bench/prompts/ingest_tools_v1.md`. Dreaming runs every `--dream-every` sessions (default 3) and after the last one.
+    - To support the agent, the LLM layer gained `tool_turn()` (LiteLLM function calling, cached like the other calls at temperature 0) and `FakeChat.tool_turn()` for tests. gemma4 calls the tools correctly through `ollama_chat`.
+    - Ceiling: every session, dated, in the prompt. Over 100k characters it keeps the most recent sessions and records how many it cut. Its answer model gets a 32k context window. The longest LoCoMo conversation is about 29k tokens.
+    - The runner answers all of a conversation's questions before judging any of them, so the ceiling's long shared prompt stays in Ollama's prompt cache between questions.
+    - Results now carry `ingest_seconds` per conversation and, under `setup_stats`, the tool agent's turns, calls, errors, tokens and time, and the dreams' count, tokens, time and rejected operations. Dividing by `sessions` gives the cost per session.
+    - CLI: `--setup` takes a comma list or `all`. `--repeats N` runs each setup N times from scratch, each repeat with its own LLM cache (`<cache>/bench-repeats/rN`), so repeats make fresh calls but can still be rerun from cache. The judge and the embedder are shared across repeats. Files are named `<group>-<benchmark>-<view>-r<repeat>.json`, with one `--group` per invocation.
+    - `make bench BENCH=locomo` runs every setup with 3 repeats on `--conversations 2 --questions 30`. Change these with `SETUPS=`, `REPEATS=` and `BENCH_ARGS=`.
+  - Checked live: every setup on the tiny fixture with gemma4 against docker-compose. The tool agent wrote dated facts to `people/ana.md` and `people/ben.md` in about 15s per session.
 - [ ] **T25 LongMemEval (s) loader**; ConvoMem 500-sample subset if time allows · ← T7 · ½–1d
   - Done when the loaders feed the same runner
 - [ ] **T26 Mem0 baseline adapter** (same model and embedder) · ← T24 · ½d

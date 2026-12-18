@@ -9,7 +9,7 @@ from bench.cli import build_parser
 from bench.datasets import locomo
 from bench.metrics import normalize_answer, token_f1
 from bench.prompts import load_prompt
-from bench.setups import NoMemory
+from bench.setups import SETUPS, NoMemory
 from remfold.core.fakes import FakeChat
 from remfold.core.llm import Message
 
@@ -104,7 +104,7 @@ def scripted_models() -> tuple[FakeChat, FakeChat]:
 
 async def test_run_scores_and_records_every_question(tmp_path: Path) -> None:
     answer_model, judge_model = scripted_models()
-    result = await runner.run(
+    [result] = await runner.run(
         "locomo",
         tiny(),
         NoMemory(),
@@ -132,7 +132,7 @@ async def test_run_scores_and_records_every_question(tmp_path: Path) -> None:
 
 async def test_concurrent_run_keeps_question_order() -> None:
     answer_model, judge_model = scripted_models()
-    result = await runner.run(
+    [result] = await runner.run(
         "locomo",
         tiny(),
         NoMemory(),
@@ -150,10 +150,74 @@ def test_cli_parses_a_subset_run() -> None:
     )
     assert (args.benchmark, args.setup, args.conversations, args.questions) == (
         "locomo",
-        "none",
+        ["none"],
         1,
         20,
     )
+    args = build_parser().parse_args(["run", "locomo", "--setup", "all", "--repeats", "3"])
+    assert args.setup == list(SETUPS) and args.repeats == 3
+    args = build_parser().parse_args(["run", "locomo", "--setup", "dream,none,dream"])
+    assert args.setup == ["dream", "none"]
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["run", "locomo", "--setup", "nope"])
+
+
+def test_repeats_get_their_own_cache(tmp_path: Path) -> None:
+    from bench.cli import repeat_settings
+    from remfold.config import Settings
+
+    base = Settings(cache_dir=tmp_path)
+    assert repeat_settings(base, 0) is base
+    assert repeat_settings(base, 2).cache_dir == tmp_path / "bench-repeats" / "r2"
+    off = Settings(cache_dir="")
+    assert repeat_settings(off, 1).cache_dir is None
+
+
+def test_result_files_are_named_by_group_and_repeat(tmp_path: Path) -> None:
+    result = runner.RunResult("locomo", "dream", {"group": "g1", "repeat": 2})
+    assert runner.write_results(result, tmp_path).name == "g1-locomo-dream-r2.json"
+
+
+async def test_full_context_keeps_the_latest_sessions() -> None:
+    from bench.setups import FullContext
+
+    conv = locomo_conversation()
+    full = FullContext()
+    await full.ingest(conv)
+    text = await full.context(conv, conv.questions[0], "full")
+    assert text.startswith("[Session on 1:56 pm on 8 May, 2023]\nCaroline: I went")
+    assert "researching adoption" in text and full.stats["conv-x"]["truncated_sessions"] == 0
+    full.max_chars = 80
+    await full.ingest(conv)
+    text = await full.context(conv, conv.questions[0], "full")
+    assert "support group" not in text and "adoption" in text
+    assert full.stats["conv-x"]["truncated_sessions"] == 1
+
+
+async def test_a_multi_view_setup_answers_once_per_view() -> None:
+    class TwoViews:
+        name = "pair"
+        views = ("a", "b")
+
+        async def ingest(self, conversation) -> None:  # noqa: ANN001
+            self.ingested = conversation.id
+
+        async def context(self, conversation, question, view) -> str:  # noqa: ANN001
+            return f"view {view}"
+
+    answers = FakeChat([lambda m: "Miso" if "view a" in m[-1]["content"] else "Tofu"] * 6)
+    verdict = json.dumps({"reasoning": "r", "verdict": "CORRECT"})
+    wrong = json.dumps({"reasoning": "r", "verdict": "WRONG"})
+    judge = FakeChat([lambda m: verdict if "grade: Miso" in m[-1]["content"] else wrong] * 6)
+    a, b = await runner.run(
+        "locomo", tiny(), TwoViews(), answer_model=answers, judge_model=judge, progress=False
+    )
+    assert (a.setup, b.setup) == ("a", "b")
+    assert a.config["setup"] == "pair" and a.config["view"] == "a"
+    assert [r["answer"] for r in a.records] == ["Miso"] * 3
+    assert all(r["correct"] for r in a.records) and not any(r["correct"] for r in b.records)
+    # Every answer is given before any judging.
+    assert len(answers.calls) == 6 and "ingest_seconds" in a.config
 
 
 # ---------------------------------------------------------------- Remfold setups
@@ -203,7 +267,7 @@ async def test_episodic_and_dream_setups(pool, monkeypatch) -> None:  # noqa: AN
     episodic = Episodic()
     episodic.memory = memory
     await episodic.ingest(conv)
-    context = await episodic.context(conv, conv.questions[0])
+    context = await episodic.context(conv, conv.questions[0], "episodic")
     assert "[1:56 pm on 8 May, 2023] Caroline: I went to the LGBTQ support group" in context
     ns = episodic.namespaces["conv-x"]
     eps = await memory.episodes.undreamed(ns)
@@ -221,9 +285,104 @@ async def test_episodic_and_dream_setups(pool, monkeypatch) -> None:  # noqa: AN
     dream.memory = memory
     dream.dream_every = 5
     await dream.ingest(conv)  # both sessions in one dream
-    assert dream.stats["conv-x"]["dreams"] == 1 and dream.stats["conv-x"]["files"] == 1
+    assert dream.stats["conv-x"]["dream"]["dreams"] == 1 and dream.stats["conv-x"]["files"] == 1
     assert "session 2 " not in chat.calls[0][1]["content"]
     assert "2023-05-08 13:56 UTC" in chat.calls[0][1]["content"]
-    context = await dream.context(conv, conv.questions[0])
+    context = await dream.context(conv, conv.questions[0], "dream")
     assert context.startswith("## people/caroline.md\n# Caroline")
     assert "2023-05-07" in context
+
+
+def _tool_reply(*calls: tuple[str, dict]) -> str:
+    return json.dumps({"tool_calls": [{"name": n, "arguments": a} for n, a in calls]})
+
+
+async def test_tools_setup_saves_through_the_memory_tools(pool) -> None:  # noqa: ANN001
+    from bench.memory_setups import Tools
+    from remfold.core.fakes import FakeChat, FakeEmbedder
+    from remfold.sdk.client import Remfold
+    from tests.conftest import TEST_EMBEDDING_DIM
+
+    conv = locomo_conversation()
+    add = {
+        "path": "people/caroline.md",
+        "content": "- 2023-05-07: Caroline went to an LGBTQ support group.",
+        "reason": "event from the conversation",
+    }
+    agent = FakeChat(
+        [
+            _tool_reply(("add_memory", add), ("no_such_tool", {})),
+            "DONE",
+            "DONE",  # session 2: nothing new
+        ]
+    )
+    setup = Tools()
+    setup.memory = Remfold(pool, FakeEmbedder(TEST_EMBEDDING_DIM), run_worker=False)
+    setup.agent = agent
+    await setup.ingest(conv)
+
+    stats = setup.stats["conv-x"]
+    assert stats["tools"]["sessions"] == 2 and stats["tools"]["turns"] == 3
+    assert stats["tools"]["calls"] == 2 and stats["tools"]["errors"] == 1
+    assert stats["files"] == 1 and "dream" not in stats
+    # The agent saw the memory prompt, the dated transcript, then the tool results.
+    first = agent.calls[0]
+    assert first[0]["role"] == "system" and "<memory_index>" in first[0]["content"]
+    assert "1:56 pm on 8 May, 2023" in first[1]["content"]
+    assert "Caroline: I went to the LGBTQ support group" in first[1]["content"]
+    results = [m for m in agent.calls[1] if m["role"] == "tool"]
+    assert len(results) == 2 and "Error" in results[1]["content"]
+    # Session 2's agent sees what session 1 saved.
+    assert "people/caroline.md" in agent.calls[2][0]["content"]
+    context = await setup.context(conv, conv.questions[0], "tools")
+    assert "2023-05-07: Caroline went to an LGBTQ support group" in context
+
+
+async def test_tools_agent_is_cut_off_and_survives_failures(pool) -> None:  # noqa: ANN001
+    from bench.memory_setups import Tools
+    from remfold.core.fakes import FakeChat, FakeEmbedder
+    from remfold.sdk.client import Remfold
+    from tests.conftest import TEST_EMBEDDING_DIM
+
+    conv = locomo_conversation()
+    search = _tool_reply(("search_memory", {"query": "Caroline"}))
+    setup = Tools()
+    setup.tool_rounds = 2
+    setup.memory = Remfold(pool, FakeEmbedder(TEST_EMBEDDING_DIM), run_worker=False)
+    setup.agent = FakeChat([search, search])  # then runs out: an LLMError in session 2
+    await setup.ingest(conv)
+    stats = setup.stats["conv-x"]["tools"]
+    assert stats["cut_off"] == 1 and stats["failed"] == 1 and stats["sessions"] == 2
+
+
+async def test_remfold_setup_has_both_views(pool, monkeypatch) -> None:  # noqa: ANN001
+    from bench.memory_setups import ToolsAndDream
+    from remfold.core.fakes import FakeChat, FakeEmbedder
+    from remfold.sdk.client import Remfold
+    from tests.conftest import TEST_EMBEDDING_DIM
+
+    conv = locomo_conversation()
+    finding = {
+        "kind": "fact",
+        "statement": "Caroline is researching adoption agencies.",
+        "file": "people/caroline.md",
+        "evidence": "session 2023-06-27",
+    }
+    dream_chat = FakeChat([json.dumps({"findings": [finding]}), '{"ops": []}'])
+    monkeypatch.setattr("remfold.sdk.client.get_chat_model", lambda *a, **k: dream_chat)
+    setup = ToolsAndDream()
+    assert setup.views == ("both", "remfold")
+    setup.memory = Remfold(pool, FakeEmbedder(TEST_EMBEDDING_DIM), run_worker=False)
+    setup.agent = FakeChat(["DONE", "DONE"])
+    setup.dream_every = 2
+    await setup.ingest(conv)
+    await setup.memory.flush()
+    stats = setup.stats["conv-x"]
+    assert stats["dream"]["dreams"] == 1 and stats["dream"]["undreamed"] == 0
+    assert stats["tools"]["sessions"] == 2
+
+    both = await setup.context(conv, conv.questions[0], "both")
+    full = await setup.context(conv, conv.questions[0], "remfold")
+    assert "adoption agencies" in both and "From past conversations" not in both
+    assert full.startswith(both) and "From past conversations:" in full
+    assert "[1:56 pm on 8 May, 2023] Caroline: I went to the LGBTQ support group" in full

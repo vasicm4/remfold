@@ -1,13 +1,23 @@
 """Deterministic stand-ins for the LLM layer, for tests and offline examples."""
 
 import hashlib
+import json
 import math
 import re
 from collections.abc import Callable, Sequence
 
 from pydantic import BaseModel, ValidationError
 
-from remfold.core.llm import ChatResult, EmbedKind, LLMError, Message, StructuredResult, Usage
+from remfold.core.llm import (
+    ChatResult,
+    EmbedKind,
+    LLMError,
+    Message,
+    StructuredResult,
+    ToolTurn,
+    Usage,
+    parse_tool_calls,
+)
 
 _TOKEN = re.compile(r"\w+")
 
@@ -49,7 +59,11 @@ Reply = str | Callable[[Sequence[Message]], str]
 
 
 class FakeChat:
-    """Replies from a script, in order. A reply may be a function of the messages."""
+    """Replies from a script, in order. A reply may be a function of the messages.
+
+    For `tool_turn`, a reply that is a JSON object with a "tool_calls" list of
+    {"name", "arguments"} asks for those calls; any other reply is plain text.
+    """
 
     model = "fake/scripted-chat"
 
@@ -95,3 +109,27 @@ class FakeChat:
                 if attempt == retries:
                     raise LLMError(f"invalid {schema.__name__}: {exc}") from exc
         raise AssertionError("unreachable")
+
+    async def tool_turn(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[dict],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+    ) -> ToolTurn:
+        text, usage = self._next(messages)
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            data = None
+        if not isinstance(data, dict) or "tool_calls" not in data:
+            return ToolTurn(text, (), usage, self.model)
+        raw = [
+            {
+                "id": f"call_{len(self.calls)}_{n}",
+                "function": {"name": c.get("name"), "arguments": c.get("arguments", {})},
+            }
+            for n, c in enumerate(data["tool_calls"])
+        ]
+        return ToolTurn(data.get("content", ""), parse_tool_calls(raw), usage, self.model)
