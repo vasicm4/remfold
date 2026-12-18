@@ -288,11 +288,11 @@ Known and left for later:
   - It discloses that the dream prompt was tuned on conv-26's 30 questions (T23), which are half of the evaluation subset. Split by conversation, Remfold led by about 5 points on the held-out conv-30 before the dreaming fix (80.0% against 75.6% for the Ceiling); after it, Remfold ties the Ceiling there (75.6%), and its overall lead comes from conv-26. The write-up says so.
   - Differences from Databricks: online tools beat dreaming here (LoCoMo rewards coverage of facts said once, and the benchmark's tool agent takes notes after every session), episodic search is much stronger (62.2% against their 35.8%), and adding it to the files helps more (+14 points against +2.3). One result matches: memory reaches full-context accuracy with about a tenth of the tokens.
   - Next for dreaming, from this: smaller batches or one extraction per session, so it keeps more detail.
-- [ ] **T30 Release:** PyPI trusted publishing, tag `v0.1.0`, smoke test in a clean venv · ← T28 · ½d
+- [x] **T30 Release:** PyPI trusted publishing, tag `v0.1.0`, smoke test in a clean venv · ← T28 · ½d
   - Done when v0.1.0 is on PyPI
   - In progress: version 0.1.0. `.github/workflows/release.yml` runs on a `v*` tag: it checks that the tag matches the package version, builds, installs the wheel in a clean venv against a pgvector service (`remfold --version`, `init`, an add and a search), then publishes with PyPI trusted publishing (no stored token). The sdist now ships only the package, tests, examples, bench code and docs, not the plan, task log, lock file, data or raw results.
   - Checked locally: the 0.1.0 wheel in a clean Python 3.12 venv passes the same smoke test.
-  - Left for the owner: add the trusted publisher on PyPI (project `remfold`, repository `vasicm4/remfold`, workflow `release.yml`, environment `pypi`), create the `pypi` environment on GitHub, push, then tag `v0.1.0`.
+  - Released on Dec 18: 0.1.0 from the release-prep commit, then 0.1.1 with the per-session dreaming fix, `inspect --dream last`, the banner and the hosted quickstart. The first `v0.1.1` tag pointed at a commit still versioned 0.1.0 and the workflow's tag check stopped it before building; the tag was moved to the version-bump commit. `pip install remfold==0.1.1` checked in a clean venv.
 
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 
