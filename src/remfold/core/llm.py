@@ -5,8 +5,10 @@ so tests can swap in the fakes from `remfold.core.fakes` and experiments can
 swap models through settings alone. The defaults are local Ollama models.
 """
 
+import asyncio
 import json
 import os
+import random
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -244,6 +246,40 @@ class LiteLLMEmbedder:
         return vectors
 
 
+# ---------------------------------------------------------------- retries
+
+_TRANSIENT_STATUS = {408, 409, 425, 429, 500, 502, 503, 504, 529}
+
+
+def is_transient(exc: BaseException) -> bool:
+    """A rate limit, timeout, dropped connection or server error: worth retrying.
+    Bad requests, auth and billing errors (such as 402, no credit) are not."""
+    litellm = _import_litellm()
+    transient = (
+        litellm.RateLimitError,
+        litellm.Timeout,
+        litellm.APIConnectionError,
+        litellm.ServiceUnavailableError,
+        litellm.InternalServerError,
+    )
+    if isinstance(exc, transient):
+        return True
+    return getattr(exc, "status_code", None) in _TRANSIENT_STATUS
+
+
+def backoff_seconds(exc: BaseException, attempt: int, cap: float = 60.0) -> float:
+    """The server's Retry-After when it gives one, else exponential with jitter."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) or {}
+    try:
+        retry_after = float(headers.get("retry-after", ""))
+    except (TypeError, ValueError):
+        retry_after = None
+    if retry_after is not None and retry_after >= 0:
+        return min(cap, retry_after + random.uniform(0, 1))
+    return min(cap, 2.0 ** (attempt + 1)) * random.uniform(0.5, 1.0)
+
+
 # ---------------------------------------------------------------- chat
 
 _FENCE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL)
@@ -264,6 +300,8 @@ class LiteLLMChat:
         ollama_think: bool = False,
         ollama_num_ctx: int | None = None,
         timeout: float = 600,
+        retries: int = 6,
+        max_backoff: float = 60.0,
     ) -> None:
         self.model = model
         self.api_base = api_base
@@ -271,6 +309,8 @@ class LiteLLMChat:
         self.ollama_think = ollama_think
         self.ollama_num_ctx = ollama_num_ctx
         self.timeout = timeout
+        self.retries = retries  # for rate limits and transient errors; not in cache keys
+        self.max_backoff = max_backoff
 
     def _provider_kwargs(self) -> dict[str, Any]:
         kwargs: dict[str, Any] = {"timeout": self.timeout}
@@ -295,12 +335,17 @@ class LiteLLMChat:
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
         kwargs.update({k: v for k, v in extra.items() if v is not None})
-        try:
-            resp = await litellm.acompletion(
-                model=self.model, messages=list(messages), temperature=temperature, **kwargs
-            )
-        except Exception as exc:
-            raise LLMError(f"chat call to {self.model} failed: {exc}") from exc
+        for attempt in range(self.retries + 1):
+            try:
+                resp = await litellm.acompletion(
+                    model=self.model, messages=list(messages), temperature=temperature, **kwargs
+                )
+                break
+            except Exception as exc:
+                if attempt < self.retries and is_transient(exc):
+                    await asyncio.sleep(backoff_seconds(exc, attempt, self.max_backoff))
+                    continue
+                raise LLMError(f"chat call to {self.model} failed: {exc}") from exc
         usage = getattr(resp, "usage", None)
         return resp.choices[0].message, Usage(
             getattr(usage, "prompt_tokens", 0) or 0, getattr(usage, "completion_tokens", 0) or 0
@@ -465,4 +510,5 @@ def get_chat_model(
         ollama_think=s.ollama_think,
         ollama_num_ctx=s.ollama_num_ctx,
         timeout=s.llm_timeout,
+        retries=s.llm_retries,
     )

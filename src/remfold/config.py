@@ -71,6 +71,10 @@ class Settings(BaseSettings):
     llm_timeout: float = Field(default=600.0, gt=0)
     """Seconds before a chat call is abandoned."""
 
+    llm_retries: int = Field(default=6, ge=0)
+    """Retries for a chat call that hits a rate limit, timeout or server error,
+    with exponential backoff (or the server's Retry-After), at most 60s apart."""
+
     embedding_timeout: float = Field(default=60.0, gt=0)
     """Seconds before an embedding call is abandoned. Kept short because the
     embedding worker holds row locks while it waits."""
@@ -97,6 +101,24 @@ class Settings(BaseSettings):
         return None if isinstance(value, str) and not value.strip() else value
 
 
+def export_api_keys(env_file: str | Path = ".env") -> list[str]:
+    """Copy provider keys (names ending in _API_KEY) from `env_file` into the
+    process environment, so LiteLLM finds them. A variable that is already
+    set wins. Returns the names exported; never their values."""
+    path = Path(env_file)
+    if not path.is_file():
+        return []
+    from dotenv import dotenv_values
+
+    exported = []
+    for name, value in dotenv_values(path).items():
+        if name.endswith("_API_KEY") and value and not os.environ.get(name):
+            os.environ[name] = value
+            exported.append(name)
+    return exported
+
+
 @lru_cache
 def get_settings() -> Settings:
+    export_api_keys()
     return Settings()

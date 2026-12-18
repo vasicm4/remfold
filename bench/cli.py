@@ -70,6 +70,18 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument(
         "--dream-every", type=positive_int, default=3, help="sessions per dream (dream, remfold)"
     )
+    r.add_argument(
+        "--full-context-chars",
+        type=positive_int,
+        help="full setup: most characters of conversation in the prompt (default 100,000; "
+        "raise it for a model with a long context window)",
+    )
+
+    rep = sub.add_parser("report", help="write the ablation table for a group of runs")
+    rep.add_argument("benchmark", choices=sorted(BENCHMARKS))
+    rep.add_argument("--group", help="the run group (default: the latest for this benchmark)")
+    rep.add_argument("--dir", type=Path, default=RESULTS_DIR, help="where the JSON results are")
+    rep.add_argument("--out", type=Path, help="markdown file (default: bench/results/<b>-<g>.md)")
     return parser
 
 
@@ -100,6 +112,8 @@ async def run_all(args: argparse.Namespace) -> list[Path]:
             setup = SETUPS[name](settings, embedder=embedder)
             if hasattr(setup, "dream_every"):
                 setup.dream_every = args.dream_every
+            if args.full_context_chars and hasattr(setup, "max_chars"):
+                setup.max_chars = args.full_context_chars
             answer_settings = settings
             if (num_ctx := getattr(setup, "answer_num_ctx", None)) and (
                 settings.ollama_num_ctx or 0
@@ -114,6 +128,7 @@ async def run_all(args: argparse.Namespace) -> list[Path]:
                 "ollama_num_ctx": answer_settings.ollama_num_ctx,
                 "dream_model": base.dream_model,
                 "dream_every": getattr(setup, "dream_every", None),
+                "full_context_chars": getattr(setup, "max_chars", None),
             }
             print(f"== {args.benchmark} · {name} · repeat {repeat + 1}/{args.repeats}", flush=True)
             results = await runner.run(
@@ -137,6 +152,11 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "download":
         print(BENCHMARKS[args.benchmark].download())
+        return 0
+    if args.command == "report":
+        from bench import report
+
+        print(f"Report: {report.main(args.benchmark, args.group, args.dir, args.out)}")
         return 0
     paths = asyncio.run(run_all(args))
     print("\nResults:\n" + "\n".join(f"  {p}" for p in paths))

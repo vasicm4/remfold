@@ -212,6 +212,81 @@ async def test_fake_chat_tool_turn() -> None:
     assert (await chat.tool_turn(MSGS, [])).text == "DONE"
 
 
+async def test_chat_retries_rate_limits_but_not_billing_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+
+    async def no_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr("remfold.core.llm.asyncio.sleep", no_sleep)
+    spy = ChatSpy(["ok"])
+    failures = [litellm.RateLimitError("slow down", "mistral", "m")] * 2
+
+    async def flaky(**kwargs: Any) -> Any:
+        if failures:
+            raise failures.pop()
+        return await spy(**kwargs)
+
+    monkeypatch.setattr(litellm, "acompletion", flaky)
+    assert (await LiteLLMChat("mistral/m").chat(MSGS)).text == "ok"
+    assert len(sleeps) == 2 and all(0 < s <= 60 for s in sleeps)
+
+    calls = 0
+
+    async def no_credit(**kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        raise litellm.BadRequestError("You need a subscription", "mistral", "m")
+
+    monkeypatch.setattr(litellm, "acompletion", no_credit)
+    with pytest.raises(LLMError, match="subscription"):
+        await LiteLLMChat("mistral/m").chat(MSGS)
+    assert calls == 1
+
+    always = litellm.RateLimitError("slow down", "mistral", "m")
+
+    async def limited(**kwargs: Any) -> Any:
+        raise always
+
+    monkeypatch.setattr(litellm, "acompletion", limited)
+    sleeps.clear()
+    with pytest.raises(LLMError):
+        await LiteLLMChat("mistral/m", retries=3).chat(MSGS)
+    assert len(sleeps) == 3
+
+
+def test_backoff_follows_retry_after() -> None:
+    from remfold.core.llm import backoff_seconds
+
+    exc = Exception("429")
+    exc.response = SimpleNamespace(headers={"retry-after": "7"})  # type: ignore[attr-defined]
+    assert 7 <= backoff_seconds(exc, 0) <= 8
+    assert backoff_seconds(exc, 0, cap=3) == 3
+    assert 4 <= backoff_seconds(Exception(), 2) <= 8  # 2**3 with jitter
+    assert backoff_seconds(Exception(), 20) <= 60
+
+
+def test_api_keys_are_exported_from_env_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from remfold.config import export_api_keys
+
+    env = tmp_path / ".env"
+    env.write_text("FOO_API_KEY=from-file\nBAR_API_KEY=from-file\nOTHER=x\nEMPTY_API_KEY=\n")
+    monkeypatch.delenv("FOO_API_KEY", raising=False)
+    monkeypatch.setenv("BAR_API_KEY", "already-set")
+    monkeypatch.delenv("OTHER", raising=False)
+    assert export_api_keys(env) == ["FOO_API_KEY"]
+    import os
+
+    assert os.environ["FOO_API_KEY"] == "from-file"
+    assert os.environ["BAR_API_KEY"] == "already-set" and "OTHER" not in os.environ
+    assert export_api_keys(tmp_path / "missing.env") == []
+    monkeypatch.delenv("FOO_API_KEY")
+
+
 async def test_structured_repairs_bad_json_once(monkeypatch: pytest.MonkeyPatch) -> None:
     good = json.dumps({"subject": "scripts", "preference": "not in /tmp"})
     spy = ChatSpy(['{"subject": "scripts"}', f"```json\n{good}\n```"])

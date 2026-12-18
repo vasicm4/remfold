@@ -156,6 +156,8 @@ def test_cli_parses_a_subset_run() -> None:
     )
     args = build_parser().parse_args(["run", "locomo", "--setup", "all", "--repeats", "3"])
     assert args.setup == list(SETUPS) and args.repeats == 3
+    args = build_parser().parse_args(["run", "longmemeval", "--full-context-chars", "600000"])
+    assert args.full_context_chars == 600_000 and args.full_context_chars is not None
     args = build_parser().parse_args(["run", "locomo", "--setup", "dream,none,dream"])
     assert args.setup == ["dream", "none"]
     with pytest.raises(SystemExit):
