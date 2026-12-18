@@ -6,10 +6,13 @@ recorded with `changed_by='dream'`, the dream run's ID and the operation's
 reason, and the run's `ops_applied` / `ops_rejected` are updated in the same
 transaction.
 
-An operation that cannot be applied (text not found, a path that exists, a
-split that would lose an entry...) is rolled back on its own and recorded as
-rejected. With `strict=True` it instead rolls back the whole call and raises
-`OpRejected`, so nothing at all is written.
+An operation that cannot be applied (text not found, a path that exists...)
+is rolled back on its own and recorded as rejected. With `strict=True` it
+instead rolls back the whole call and raises `OpRejected`, so nothing at all
+is written.
+
+A split or merge never loses a fact: a source entry the proposed text drops
+is added back verbatim, and the reason says how many.
 """
 
 import json
@@ -158,15 +161,23 @@ def _keep_lost_entries(
     source: str, parts: list[tuple[str, str]]
 ) -> tuple[list[tuple[str, str]], int]:
     """Append, verbatim, each source entry the parts do not keep to the part it
-    overlaps most, so a split never loses a fact. Returns the parts and how
-    many entries were added back."""
+    overlaps most, so a split or merge never loses a fact. Returns the parts
+    and how many entries were added back."""
     contents = [content for _, content in parts]
-    lost = [e for e in _entries(source) if not _is_kept(e, contents)]
+    # dict.fromkeys: an entry repeated in the source (two merged files that
+    # both state it) comes back once.
+    lost = list(dict.fromkeys(e for e in _entries(source) if not _is_kept(e, contents)))
     for entry in lost:
         words = _words(entry)
         best = max(range(len(parts)), key=lambda i: len(words & _words(contents[i])))
         contents[best] = contents[best].rstrip("\n") + "\n" + entry
     return [(path, c) for (path, _), c in zip(parts, contents, strict=True)], len(lost)
+
+
+def _with_kept(reason: str, restored: int) -> str:
+    if not restored:
+        return reason
+    return f"{reason} (kept {restored} source entr{'y' if restored == 1 else 'ies'} verbatim)"
 
 
 class _Applier:
@@ -197,9 +208,7 @@ class _Applier:
         parts, restored = _keep_lost_entries(
             source.content, [(normalize_path(p.path), p.content) for p in op.parts]
         )
-        reason = op.reason
-        if restored:
-            reason += f" (kept {restored} source entr{'y' if restored == 1 else 'ies'} verbatim)"
+        reason = _with_kept(op.reason, restored)
         for path, _ in parts:
             if path != source.path and await b.exists(path):
                 raise FileExists(f"split part {path!r} already exists; choose a new path")
@@ -217,9 +226,11 @@ class _Applier:
     async def _merge(self, op: MergeOp) -> list[tuple[str, int]]:
         b, kw = self.batch, self.kw
         sources = [normalize_path(s) for s in op.sources]
-        for path in sources:
-            await b.read(path)  # each source must exist
+        texts = [(await b.read(path)).content for path in sources]  # each source must exist
         target = normalize_path(op.target)
+        # As for a split, an entry the merged text drops is kept, verbatim:
+        # removing a stale fact is an update or delete, where it is explicit.
+        [(_, content)], restored = _keep_lost_entries("\n\n".join(texts), [(target, op.content)])
         if target not in sources and await b.exists(target):
             raise FileExists(f"merge target {target!r} already exists and is not a source")
         written: list[tuple[str, int]] = []
@@ -228,7 +239,9 @@ class _Applier:
             if path != target:
                 f = await b.delete(path, reason=f"merged into {target}: {op.reason}", **kw)
                 written.append((f.path, f.version))
-        f = await b.write(target, op.content, reason=op.reason, op=Op.MERGE, **kw)
+        f = await b.write(
+            target, content, reason=_with_kept(op.reason, restored), op=Op.MERGE, **kw
+        )
         written.append((f.path, f.version))
         return written
 

@@ -1,4 +1,5 @@
-"""Bugs found in the week-1 review. Each test reproduces one, then guards the fix."""
+"""Bugs found in reviews (week 1, and the Dec 18 review fixed in 0.1.2). Each test
+reproduces one, then guards the fix."""
 
 import asyncio
 import json
@@ -14,8 +15,11 @@ from bench.setups import NoMemory
 from remfold.core.embed_queue import EmbeddingWorker
 from remfold.core.episodes import EpisodeStore, Role
 from remfold.core.fakes import FakeChat, FakeEmbedder
+from remfold.core.files import FileStore
 from remfold.core.llm import EmbedKind, LLMError
 from remfold.core.search import Searcher
+from remfold.dream.apply import apply_ops, parse_ops
+from remfold.dream.runs import DreamRunStore
 from tests.conftest import TEST_EMBEDDING_DIM as DIM
 from tests.test_bench import FIXTURE
 
@@ -138,3 +142,34 @@ def test_failed_first_migration_does_not_pin_the_embedding_dim(db_url: str) -> N
         migrate(db_url, 1024)  # nothing was built, so a different size must be allowed
     except MigrationError as exc:
         pytest.fail(f"refused after a failed first run: {exc}")
+
+
+# ---------------------------------------------------------------- Dec 18 review (0.1.2)
+
+REVIEW_NS = "u1"
+
+
+async def test_merge_keeps_entries_the_proposal_dropped(pool: AsyncConnectionPool) -> None:
+    files, runs = FileStore(pool), DreamRunStore(pool)
+    await files.write(REVIEW_NS, "a.md", "# A\n\n- fact one\n- fact two\n", reason="seed")
+    await files.write(REVIEW_NS, "b.md", "# B\n\n- fact three\n- fact two\n", reason="seed")
+    run = await runs.start(REVIEW_NS)
+    proposal = parse_ops(
+        [
+            {
+                "op": "merge",
+                "sources": ["a.md", "b.md"],
+                "target": "a.md",
+                "content": "# A\n\n- fact one\n",
+                "reason": "same subject",
+            }
+        ]
+    )
+    await apply_ops(files, REVIEW_NS, proposal, dream_run_id=run.id, strict=True)
+    # Dropped entries come back once each, even one both sources stated.
+    assert (await files.read(REVIEW_NS, "a.md")).content == (
+        "# A\n\n- fact one\n- fact two\n- fact three\n"
+    )
+    assert [f.path for f in await files.list_files(REVIEW_NS)] == ["a.md"]
+    last = (await files.history(REVIEW_NS, "a.md"))[-1]
+    assert last.reason == "same subject (kept 2 source entries verbatim)"
