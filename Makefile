@@ -12,7 +12,7 @@ ifndef GROUP
 NEW_GROUP := $(BENCH)-$(shell date -u +%Y%m%dT%H%M%SZ)
 endif
 
-.PHONY: ablation bench report test lint
+.PHONY: ablation bench report test lint demo-gif
 
 ablation:
 	$(MAKE) bench report GROUP=$(or $(GROUP),$(NEW_GROUP))
@@ -30,3 +30,7 @@ test:
 
 lint:
 	uv run ruff check && uv run ruff format --check
+
+# The README GIF (needs VHS, and a hosted chat model in .env; see docs/demo.tape).
+demo-gif:
+	vhs docs/demo.tape
