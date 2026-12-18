@@ -7,7 +7,7 @@ them, so a bad proposal is refused rather than corrupting memory.
 - update: replace exact text in a file
 - delete: remove exact text, or a whole file
 - split: divide one file into several (every entry must survive)
-- merge: combine several files into one
+- merge: combine several files into one (every entry must survive)
 """
 
 from typing import Annotated, Literal

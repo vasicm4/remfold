@@ -90,7 +90,10 @@ MAX_STEP_CHARS = 100_000
 
 
 def cap_step(content: str, limit: int = MAX_STEP_CHARS) -> str:
-    """Cut a step's text to `limit` characters, saying how much was left out."""
+    """Cut a step's text to `limit` characters, saying how much was left out.
+    NUL characters (binary tool output), which Postgres text cannot hold,
+    become U+FFFD."""
+    content = content.replace("\x00", "\ufffd")
     if len(content) <= limit:
         return content
     return content[:limit] + f"\n[... {len(content) - limit} more characters not logged]"
