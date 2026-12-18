@@ -133,13 +133,13 @@ each, 3 repeats with fresh LLM calls per repeat:
 | Setup | Accuracy | 95% CI | Temporal | Tokens in / question | Ingest tokens / session |
 |---|---|---|---|---|---|
 | Floor | 16.7 ± 1.7% | 8–26 | 6% | 107 | – |
-| D-dream | 57.8 ± 1.9% | 47–68 | 92% | 2,019 | 3,014 |
+| D-dream | 61.7 ± 7.3% | 52–71 | 78% | 2,114 | 5,443 |
 | E | 62.2 ± 2.5% | 49–73 | 49% | 721 | 0 |
-| D-both | 66.1 ± 4.2% | 56–76 | 90% | 911 | 12,477 |
+| D-both | 63.9 ± 6.7% | 54–73 | 84% | 920 | 16,486 |
 | Mem0 | 68.3 ± 4.4% | 59–78 | 67% | 543 | 23,969 |
 | D-tools | 69.4 ± 1.0% | 59–79 | 90% | 874 | 7,913 |
 | Ceiling | 69.4 ± 1.0% | 58–80 | 53% | 15,206 | – |
-| **Remfold** | **77.2 ± 3.9%** | 67–86 | 94% | 1,531 | 12,477 |
+| **Remfold** | **77.8 ± 5.1%** | 68–86 | 88% | 1,541 | 16,486 |
 
 The ± is the spread between repeats. The interval bootstraps over the 60
 questions, and it is what limits the claims. Remfold scores highest, with a
@@ -148,21 +148,36 @@ Mem0's and D-tools', so this is a direction, not a proven win.
 
 Three findings are clearer:
 
-- **Absolute dates in the files fix time questions.** Every setup with memory
-  files gets about 90% of temporal questions right, against about 50% for the
+- **Absolute dates in the files fix time questions.** Setups with memory
+  files get 78–90% of temporal questions right, against about 50% for the
   Ceiling and for E. Raw sessions say "yesterday" and "last Friday", and the
   answerer often resolves those against the wrong date. The files hold "on
   7 May 2023", written at dream or save time when the session date is known.
-- **Files and episodes are complementary.** D-both alone gets 66.1% and E
-  alone 62.2%, but together they reach 77.2%. The files answer the temporal
+- **Files and episodes are complementary.** D-both alone gets 63.9% and E
+  alone 62.2%, but together they reach 77.8%. The files answer the temporal
   and single-hop questions. Episodic search recovers details the files dropped.
-- **Dreaming alone keeps too little.** D-dream wrote about 8k characters of
-  memory per conversation, against 18.5k for the tool agent, which made about
-  150 tool calls per conversation. One extraction call over 3 sessions keeps
-  fewer, more general facts. The files say Caroline "moved from her home
-  country four years ago", while "Sweden" survives only in a line about her
-  grandmother, so "Where did Caroline move from?" fails. D-dream is the only
-  memory setup below E.
+- **Dreaming alone keeps less than the tool agent.** D-dream keeps about 11k
+  characters of memory per conversation, against 19k for the tool agent, which
+  makes about 150 tool calls per conversation. Dreaming keeps fewer, more
+  general facts: its files say Caroline "moved from her home country four
+  years ago", while "Sweden" survives only in a line about her grandmother, so
+  "Where did Caroline move from?" is answered right only when the model links
+  the two (1 repeat in 3). Dreaming alone doesn't beat episodic search.
+
+**A bug found late, and fixed.** Dreaming first extracted 3 sessions per call.
+Making the README demo showed that the model tends to return nothing for a
+whole batch when one of its sessions is already in memory: a team decision
+mentioned in passing was dropped 4 times in 4 that way, and found 4 times in 4
+when its session was extracted alone. A rewritten prompt didn't help, so
+Remfold now extracts one session per call, and later calls see what earlier
+ones found. Re-running the three dreaming setups, D-dream's memory grew from
+about 7.5k to 11k characters per conversation and its accuracy from 57.8% to
+61.7%, but with a wider spread between repeats and fewer temporal questions
+right (78%, from 92%). D-both (66.1% to 63.9%) and Remfold (77.2% to 77.8%)
+moved within the noise. The fix is right for real use, where a decision said
+once in passing should not be lost, but on this benchmark it didn't change
+the picture. Dreaming also costs more: about 5.4k tokens per session instead
+of 3k, most of it cached.
 
 **A caveat about tuning.** The dream prompt (extract_v3) was iterated on
 LoCoMo's conv-26, with the same 30 questions this subset uses. conv-30 was
@@ -174,12 +189,12 @@ never looked at. Split by conversation:
 | E | 50.0% | 74.4% |
 | Mem0 | 62.2% | 74.4% |
 | D-tools | 72.2% | 66.7% |
-| D-dream | 60.0% | 55.6% |
-| **Remfold** | 74.4% | **80.0%** |
+| D-dream | 61.1% | 62.2% |
+| **Remfold** | 80.0% | 75.6% |
 
-On the held-out conversation Remfold still leads, by about 5 points rather than
-8. The memory-file setups look relatively better on conv-26, where E and the
-Ceiling are weak. Some of that is the conversation (conv-26 is longer, and its
+On the held-out conversation Remfold ties the Ceiling (75.6%) and is about a
+point above E and Mem0. Its lead over full context comes from conv-26, the
+conversation the dream prompt was tuned on, where E and the Ceiling are weak. Some of that is the conversation (conv-26 is longer, and its
 sample has twice the multi-hop questions and the only open-domain ones) and
 some is likely tuning. With 30 questions per
 conversation the two can't be separated.
@@ -213,7 +228,7 @@ differ.
 
 **Online tools beat dreaming here; Databricks found the reverse.** Their
 dreaming alone scored 63.5% and online tools alone 53.9%. Here D-tools scores
-69.4% and D-dream 57.8%. Two reasons, both from how the benchmark is built.
+69.4% and D-dream 61.7%. Two reasons, both from how the benchmark is built.
 First, the tool agent here sees each session right after it happens and is
 asked to save what matters, so it takes notes almost exhaustively. A working
 agent saves an instruction only when it notices one. Second, LoCoMo asks about
@@ -222,9 +237,9 @@ rewards coverage over generalisation. The Genie cases come from 29 real users,
 and the examples Databricks gives are standing instructions and facts that
 change over time (a team moving from one metric to another, a project
 splitting in two). Those recur across sessions, which is what dreaming's
-consolidation is for. The fix this points to for Remfold is smaller batches, or one
-extraction per session, so dreaming keeps more detail. It isn't a sign that
-dreaming is the wrong idea.
+consolidation is for. Extracting one session at a time (the fix above)
+narrowed the gap in what dreaming keeps but didn't close it. None of this says
+dreaming is the wrong idea, only that this benchmark doesn't reward it.
 
 **Episodic memory is much stronger here.** Databricks' episodic-only setup
 scored 35.8%, far below derived memory (66.1%). Here E scores 62.2%, close to
@@ -236,12 +251,13 @@ say which one is current. That is likely the bigger share of an enterprise
 benchmark.
 
 **Combining the stores helps more.** For Databricks, adding episodic search
-to derived memory moved 66.1% to 68.4%. Here it moves 66.1% to 77.2%, for the
+to derived memory moved 66.1% to 68.4%. Here it moves 63.9% to 77.8%, for the
 reason above: episodic search fills in the details the files dropped.
 
 One result matches: memory reaches full-context accuracy with about a tenth
 of the input tokens. Databricks reported 88.1% against 87.8% with roughly 12×
-fewer tokens. Here it is 77.2% against 69.4% with 10× fewer. On LongMemEval,
+fewer tokens. Here it is 77.8% against 69.4% with 10× fewer, and a tie on the
+held-out conversation. On LongMemEval,
 full context couldn't be sent at all without truncation.
 
 ## Try it

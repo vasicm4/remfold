@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.svg" alt="Remfold: agent memory that dreams" width="606">
+  <img src="docs/banner.svg" alt="Remfold: agent memory that dreams" width="654">
 </p>
 
 # Remfold
@@ -119,22 +119,23 @@ embeddings. Mem0 runs on the same models.
 | Setup | What the answerer sees | Accuracy | 95% CI | Temporal | Tokens in / question |
 |---|---|---|---|---|---|
 | Floor | nothing | 16.7 ± 1.7% | 8–26 | 6% | 107 |
-| D-dream | memory files written by dreaming only | 57.8 ± 1.9% | 47–68 | 92% | 2,019 |
+| D-dream | memory files written by dreaming only | 61.7 ± 7.3% | 52–71 | 78% | 2,114 |
 | E | episodic search (top 10 past steps) | 62.2 ± 2.5% | 49–73 | 49% | 721 |
-| D-both | memory files from the tools and dreaming | 66.1 ± 4.2% | 56–76 | 90% | 911 |
+| D-both | memory files from the tools and dreaming | 63.9 ± 6.7% | 54–73 | 84% | 920 |
 | Mem0 | Mem0's top 10 memories | 68.3 ± 4.4% | 59–78 | 67% | 543 |
 | D-tools | memory files written by the agent's tools only | 69.4 ± 1.0% | 59–79 | 90% | 874 |
 | Ceiling | the whole conversation | 69.4 ± 1.0% | 58–80 | 53% | 15,206 |
-| **Remfold** | memory files (tools + dreaming) + episodic search | **77.2 ± 3.9%** | 67–86 | 94% | 1,531 |
+| **Remfold** | memory files (tools + dreaming) + episodic search | **77.8 ± 5.1%** | 68–86 | 88% | 1,541 |
 
 - The full system scores highest, with a tenth of the Ceiling's input tokens. With only
-  60 questions the intervals overlap, so read it as a direction, not a settled result.
-- Memory files fix time questions. They store absolute dates, and every setup with them gets
-  about 90% of temporal questions right, against about 50% when the answerer reads raw sessions.
-- Dreaming alone keeps too little. It wrote about 8k characters per conversation, against
-  18.5k for the online tools, and loses the details multi-hop questions need. Databricks
-  reported the opposite ordering for MemCurrent.
-- Writing memory costs about 12.5k LLM tokens per session for Remfold, and 24k for Mem0.
+  60 questions the intervals overlap, so read it as a direction, not a settled result. On
+  the one conversation never used for tuning, it ties the Ceiling (75.6%).
+- Memory files fix time questions. They store absolute dates, and setups with them get
+  78–90% of temporal questions right, against about 50% when the answerer reads raw sessions.
+- Dreaming alone keeps less than online tools: about 11k characters per conversation against
+  19k, and it doesn't beat plain episodic search. Databricks reported dreaming ahead of tools
+  for MemCurrent.
+- Writing memory costs about 16.5k LLM tokens per session for Remfold, and 24k for Mem0.
 
 On 30 [LongMemEval-S](https://github.com/xiaowu0162/LongMemEval) questions (about 48 sessions
 each), episodic search scores 64.4 ± 1.9% and the Ceiling 43.3%, after cutting each history to
