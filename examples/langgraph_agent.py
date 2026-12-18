@@ -26,6 +26,11 @@ BASE_PROMPT = "You are a concise coding assistant. Answer in a few sentences."
 
 async def main(text: str) -> None:
     settings = get_settings()
+    if not settings.llm_model.startswith("ollama"):
+        sys.exit(
+            f"This example runs on Ollama, and REMFOLD_LLM_MODEL is {settings.llm_model}. "
+            "For a hosted model, use examples/openai_agents_agent.py (any LiteLLM model)."
+        )
     model = ChatOllama(
         model=settings.llm_model.split("/", 1)[-1],  # "ollama_chat/gemma4" -> "gemma4"
         base_url=settings.llm_api_base,

@@ -33,11 +33,35 @@ uv run remfold dream      # fold the two sessions into the memory files
 uv run remfold inspect    # files, sessions waiting, recent dreams
 ```
 
-To use a hosted model instead of Ollama, set for example
-`REMFOLD_LLM_MODEL=openai/gpt-4o-mini`, `REMFOLD_DREAM_MODEL=openai/gpt-4o-mini`,
-`REMFOLD_EMBEDDING_MODEL=openai/text-embedding-3-small` and `REMFOLD_EMBEDDING_DIM=1536`
-(on a new database), plus the provider's API key. Every setting is listed in
-[`.env.example`](.env.example).
+### Without a GPU: a hosted model for chat
+
+Local gemma4 is a 10 GB download and takes about a minute per step on a CPU. With a hosted
+chat model, only the embedding model runs in Ollama (274 MB). The benchmark results below
+used Mistral Small 4; the whole quickstart costs a fraction of a cent.
+
+```bash
+git clone https://github.com/vasicm4/remfold && cd remfold
+uv sync --all-extras
+docker compose up -d --wait
+ollama pull nomic-embed-text                          # embeddings stay local
+cat > .env <<'EOF'
+MISTRAL_API_KEY=your-key-here
+REMFOLD_LLM_MODEL=mistral/mistral-small-2603
+REMFOLD_DREAM_MODEL=mistral/mistral-small-2603
+EOF
+uv run remfold init
+
+# The OpenAI Agents SDK example takes any LiteLLM model; the LangGraph one is Ollama-only.
+uv run python examples/openai_agents_agent.py "Never write scripts in /tmp; use ./scratch. Remember that."
+uv run python examples/openai_agents_agent.py "Write a log cleanup script. Where will you save it?"
+uv run remfold dream && uv run remfold inspect
+```
+
+Any [LiteLLM](https://docs.litellm.ai/docs/providers) chat model works the same way: set its
+API key (any `NAME_API_KEY` line in `.env` is passed on) and the two model names. To move
+embeddings to a hosted model too, set `REMFOLD_EMBEDDING_MODEL` and `REMFOLD_EMBEDDING_DIM`
+on a new database, for example `openai/text-embedding-3-small` and 1536. Every setting is
+listed in [`.env.example`](.env.example).
 
 ## How it works
 
