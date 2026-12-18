@@ -68,10 +68,20 @@ def extract_messages(memory: str, batch: Sequence[SessionUnit]) -> list[dict[str
     ]
 
 
+def with_found(memory: str, found: Sequence[Finding]) -> str:
+    """`memory` plus what earlier calls of this dream found, which is not saved
+    yet: the model then skips those facts instead of adding them twice."""
+    if not found:
+        return memory
+    lines = "\n".join(f"- {f.statement}" for f in found)
+    return f"{memory}\n\n=== found earlier in this dream, not saved yet ===\n{lines}"
+
+
 async def extract(
     chat: ChatModel, memory: str, batches: Sequence[Sequence[SessionUnit]]
 ) -> ExtractResult:
-    """One extract call per batch of session units, all against `memory`.
+    """One extract call per batch of session units, in order. Each call sees
+    `memory` and the findings of the calls before it.
 
     Findings from every batch are returned in order. A model that keeps
     returning invalid JSON raises `LLMError`.
@@ -80,7 +90,10 @@ async def extract(
     usage = Usage()
     for batch in batches:
         result = await chat.structured(
-            extract_messages(memory, batch), Findings, retries=2, max_tokens=MAX_OUTPUT_TOKENS
+            extract_messages(with_found(memory, findings), batch),
+            Findings,
+            retries=2,
+            max_tokens=MAX_OUTPUT_TOKENS,
         )
         findings += result.value.findings
         usage += result.usage

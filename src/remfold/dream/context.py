@@ -104,3 +104,17 @@ def batch_units(units: Sequence[SessionUnit], budget: int) -> list[list[SessionU
             batches.append([unit])
             size = len(unit.text)
     return batches
+
+
+def session_batches(units: Sequence[SessionUnit], budget: int) -> list[list[SessionUnit]]:
+    """One batch per session (a long session's parts still split by `budget`).
+
+    Sessions are not batched together: with a session whose facts are already
+    in memory next to one with a new fact, models tend to return nothing for
+    the whole batch. Mistral Small 4 dropped a new decision 4 times in 4 that
+    way, and found it 4 times in 4 when its session was extracted alone.
+    """
+    by_session: dict[UUID, list[SessionUnit]] = {}
+    for unit in units:
+        by_session.setdefault(unit.episode_id, []).append(unit)
+    return [batch for parts in by_session.values() for batch in batch_units(parts, budget)]

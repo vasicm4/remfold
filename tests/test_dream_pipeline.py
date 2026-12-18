@@ -44,11 +44,17 @@ async def test_dream_writes_versions_with_reasons_and_marks_episodes(
     await files.add(NS, "projects/falcon.md", METRIC_SEED, reason="seed")
     first = await log_session(episodes, NS, METRIC_CHANGE)
     second = await log_session(episodes, NS, [("user", "hi"), ("assistant", "hello")])
-    chat = FakeChat([json.dumps({"findings": [CORRECTION, NEW_FACT]})])
+    chat = FakeChat([json.dumps({"findings": [CORRECTION, NEW_FACT]}), '{"findings": []}'])
 
     report = await Dreamer(pool, chat).dream(NS, consolidate=False)
 
-    assert report.skipped is None and len(chat.calls) == 1  # both sessions in one batch
+    # One extract call per session; the second sees what the first found, unsaved.
+    assert report.skipped is None and len(chat.calls) == 2
+    first_call, second_call = (call[-1]["content"] for call in chat.calls)
+    assert "found earlier in this dream" not in first_call and "user: hi" not in first_call
+    found = "found earlier in this dream, not saved yet ===\n- The Falcon team reports weekly"
+    assert found in second_call
+    assert "user: hi" in second_call
     run = report.run
     assert run.status == "succeeded" and run.prompt_version == PROMPT_VERSION
     assert sorted(map(str, run.episodes_in)) == sorted([first, second])

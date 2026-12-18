@@ -21,7 +21,7 @@ from remfold.dream.consolidate import (
     needs_consolidation,
     propose_consolidation,
 )
-from remfold.dream.context import batch_units, render_memory, session_units
+from remfold.dream.context import render_memory, session_batches, session_units
 from remfold.dream.extract import EXTRACT_PROMPT_VERSION, Finding, extract
 from remfold.dream.runs import DreamRun, DreamRunStore
 from remfold.dream.write import WRITE_RULES_VERSION, findings_to_ops
@@ -141,7 +141,7 @@ class Dreamer:
         memory_files = await self.files.list_files(ns)
         memory = render_memory(memory_files, self.memory_chars)
 
-        extracted = await extract(self.chat, memory, batch_units(units, self.max_input_chars))
+        extracted = await extract(self.chat, memory, session_batches(units, self.max_input_chars))
         await self.runs.add_usage(run_id, extracted.usage.tokens_in, extracted.usage.tokens_out)
         report.findings = extracted.findings
 
