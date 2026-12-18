@@ -6,7 +6,7 @@ Appending never waits on embeddings. A step is stored with no embedding, and
 logged just before a crash are embedded on the next start.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -180,6 +180,42 @@ class EpisodeStore:
         if self.on_append:
             self.on_append()
         return step
+
+    async def log_episode(
+        self,
+        namespace: str,
+        steps: Sequence[tuple[Role | str, str, dict[str, Any] | None]],
+        metadata: dict[str, Any] | None = None,
+        *,
+        summary: str | None = None,
+    ) -> Episode:
+        """Store a finished session in one transaction: the episode, its
+        `(role, content, metadata)` steps and its close. All or nothing, so a
+        caller that fails part-way (a hook that is killed) leaves no half
+        session behind and can simply log it again."""
+        _check_namespace(namespace)
+        rows = [(Role(role), content, meta) for role, content, meta in steps]
+        async with self.pool.connection() as conn, conn.transaction():
+            cur = conn.cursor(row_factory=class_row(Episode))
+            await cur.execute(
+                f"INSERT INTO episodes (namespace, metadata, ended_at, summary) "
+                f"VALUES (%s, %s, now(), %s) RETURNING {_EPISODE_COLS}",
+                (namespace, Jsonb(metadata or {}), summary),
+            )
+            episode = await cur.fetchone()
+            assert episode is not None
+            async with conn.cursor() as steps_cur:
+                await steps_cur.executemany(
+                    "INSERT INTO steps (episode_id, namespace, seq, role, content, metadata) "
+                    "VALUES (%s, %s, %s, %s, %s, %s)",
+                    [
+                        (episode.id, namespace, seq, role.value, content, Jsonb(meta or {}))
+                        for seq, (role, content, meta) in enumerate(rows)
+                    ],
+                )
+        if rows and self.on_append:
+            self.on_append()
+        return episode
 
     async def close_episode(self, episode_id: UUID, summary: str | None = None) -> Episode:
         """End the episode, which makes it ready for the next dream. Closing twice is a no-op."""

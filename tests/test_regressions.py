@@ -214,3 +214,46 @@ def test_replaces_must_be_a_whole_line() -> None:
     assert [(o.op, o.path) for o in ops] == [("update", "prefs.md"), ("add", "prefs.md")]
     assert (ops[0].old_text, ops[0].new_text) == ("Likes tea", "Likes coffee")
     assert ops[1].content == "- Uses Go 1.22"
+
+
+async def test_a_failed_session_end_hook_loses_no_lines(
+    pool: AsyncConnectionPool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from remfold import claude_hooks
+    from remfold.config import Settings
+    from remfold.sdk.client import Remfold
+
+    memory = Remfold(
+        pool,
+        FakeEmbedder(DIM),
+        run_worker=False,
+        settings=Settings(_env_file=None, cache_dir=None),
+    )
+
+    async def connect() -> Remfold:
+        return memory
+
+    monkeypatch.setattr(claude_hooks, "_connect", connect)
+    lines = [
+        json.dumps({"type": "user", "message": {"role": "user", "content": f"message {i}\x00"}})
+        for i in range(5)
+    ]
+    payload = {"session_id": "s1"}
+
+    # Fail in the middle of storing the steps: Postgres refuses a NUL character
+    # when it is not replaced first.
+    monkeypatch.setattr(claude_hooks, "cap_step", lambda text: text)
+    with pytest.raises(psycopg.DataError):
+        await claude_hooks.session_end(REVIEW_NS, payload, lines)
+    async with pool.connection() as conn:
+        row = await (await conn.execute("SELECT count(*) FROM episodes")).fetchone()
+    assert row == (0,)  # no half session, and no transcript_lines claimed
+
+    monkeypatch.undo()
+    monkeypatch.setattr(claude_hooks, "_connect", connect)
+    assert await claude_hooks.session_end(REVIEW_NS, payload, lines) == 5
+    [episode] = await memory.episodes.undreamed(REVIEW_NS)
+    steps = await memory.episodes.list_steps(episode.id)
+    assert [s.seq for s in steps] == [0, 1, 2, 3, 4]
+    assert steps[0].content == "message 0\ufffd"  # NUL replaced, not lost
+    assert episode.metadata["transcript_lines"] == 5

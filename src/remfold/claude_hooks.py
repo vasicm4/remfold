@@ -178,8 +178,12 @@ async def session_end(namespace: str, payload: dict[str, Any], lines: list[str])
         steps = parse_transcript(lines[start:])
         if not steps:
             return 0
-        episode = await memory.episodes.open_episode(
+        # One transaction: `transcript_lines` is only recorded together with
+        # the steps it covers, so a hook killed part-way logs nothing and the
+        # next session end logs the same lines again.
+        await memory.episodes.log_episode(
             namespace,
+            [(step.role, cap_step(step.content), step.metadata) for step in steps],
             {
                 "source": SOURCE,
                 "claude_session_id": session_id,
@@ -189,11 +193,6 @@ async def session_end(namespace: str, payload: dict[str, Any], lines: list[str])
                 "end_reason": payload.get("reason"),
             },
         )
-        for step in steps:
-            await memory.episodes.append_step(
-                episode.id, step.role, cap_step(step.content), step.metadata
-            )
-        await memory.episodes.close_episode(episode.id)
         return len(steps)
     finally:
         await memory.close()
