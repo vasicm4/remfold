@@ -7,6 +7,8 @@ operations to the same files, with no model call, so it writes what was shown.
 """
 
 import difflib
+import re
+import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -44,7 +46,12 @@ class FileChange:
 
     def diff(self) -> str:
         """The change as a unified diff, without the file header."""
-        old, new = ((text or "").splitlines() for text in (self.before, self.after))
+        # Not splitlines(): it splits at U+2028 and others too, and a change of
+        # one of those for a line break would not show.
+        old, new = (
+            text.removesuffix("\n").split("\n") if text else []
+            for text in (self.before, self.after)
+        )
         return "\n".join(list(difflib.unified_diff(old, new, lineterm="", n=2))[2:])
 
 
@@ -75,16 +82,19 @@ def make_proposal(before: Sequence[MemoryFile], results: Sequence[ApplyResult]) 
     files they touched as they were in `before`."""
     known = {f.path: [f.id, f.version] for f in before}
     applied = [o for result in results for o in result.applied]
-    stages: dict[str, list[Any]] = {}
+    stages: dict[str, dict[str, Any]] = {}
     for outcome in applied:
-        stages.setdefault(outcome.stage, []).append(outcome.op.model_dump(mode="json"))
+        stage = stages.setdefault(outcome.stage, {"stage": outcome.stage, "ops": [], "numbers": []})
+        stage["ops"].append(outcome.op.model_dump(mode="json"))
+        stage["numbers"].append(outcome.index)  # those that were rejected have the others
     return {
-        "stages": [{"stage": stage, "ops": ops} for stage, ops in stages.items()],
+        "stages": list(stages.values()),
         "base": {path: known.get(path) for o in applied for path, _version in o.files},
     }
 
 
-async def pending_run(batch: FileBatch) -> DreamRun:
+async def pending_run(batch: FileBatch, run_id: UUID | None = None) -> DreamRun:
+    """The run waiting for review. With `run_id` it has to be that one."""
     cur = batch.conn.cursor(row_factory=class_row(DreamRun))
     await cur.execute(
         f"SELECT {RUN_COLS} FROM dream_runs WHERE namespace = %s AND status = 'proposed' "
@@ -94,6 +104,8 @@ async def pending_run(batch: FileBatch) -> DreamRun:
     run = await cur.fetchone()
     if run is None:
         raise NoProposal(f"no dream is waiting for review in namespace {batch.namespace!r}")
+    if run_id not in (None, run.id):
+        raise NoProposal(f"dream {run_id} is not waiting for review any more, but {run.id} is")
     return run
 
 
@@ -120,6 +132,7 @@ async def apply_proposal(batch: FileBatch, run: DreamRun) -> list[ApplyResult]:
                     strict=True,
                     batch=batch,
                     stage=stage["stage"],
+                    numbers=stage.get("numbers"),
                 )
             )
         except OpRejected as exc:  # such as a new file where this one needs a folder
@@ -142,21 +155,24 @@ async def review(files: FileStore, namespace: str) -> Review | None:
         return Review(run, changes_between(before, await batch.list_files(), results))
 
 
-async def approve(files: FileStore, namespace: str) -> DreamRun:
+async def approve(files: FileStore, namespace: str, run_id: UUID | None = None) -> DreamRun:
     """Write the waiting proposal to memory. All of it or, if a file it touches
-    has changed since, nothing (`StaleProposal`)."""
+    has changed since, nothing (`StaleProposal`). `run_id` is the dream that was
+    looked at: if another one waits by now, that raises `NoProposal`."""
     async with files.batch(namespace) as batch:
-        run = await pending_run(batch)
+        run = await pending_run(batch, run_id)
         await apply_proposal(batch, run)
         await _mark_dreamed(batch, run.episodes_in)
         return await _finish(batch, run.id, "status = 'succeeded', proposal = NULL")
 
 
-async def discard(files: FileStore, namespace: str, *, redream: bool = False) -> DreamRun:
+async def discard(
+    files: FileStore, namespace: str, run_id: UUID | None = None, *, redream: bool = False
+) -> DreamRun:
     """Drop the waiting proposal. Its sessions count as dreamed, or the next
     dream would propose the same again, unless `redream` leaves them to it."""
     async with files.batch(namespace) as batch:
-        run = await pending_run(batch)
+        run = await pending_run(batch, run_id)
         if not redream:
             await _mark_dreamed(batch, run.episodes_in)
         return await _finish(batch, run.id, "status = 'discarded'")
@@ -183,32 +199,62 @@ async def _finish(batch: FileBatch, run_id: UUID, change: str) -> DreamRun:
 # ---------------------------------------------------------------- text
 
 
+# Control characters, and those that turn or hide the text after them. Memory
+# comes from a model and from tools: shown raw, it could move the cursor and
+# paint over what it says.
+_UNPRINTABLE = re.compile(
+    "[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff]"
+)
+
+
+def printable(text: str) -> str:
+    """`text` for a terminal, with its unprintable characters as escapes."""
+    return _UNPRINTABLE.sub(lambda m: m.group().encode("unicode_escape").decode(), text)
+
+
+def one_line(text: object) -> str:
+    return printable(" ".join(str(text).split()))
+
+
 def changes_text(changes: Sequence[FileChange]) -> str:
     parts = []
     for change in changes:
         what = "new file" if change.before is None else "removed" if change.after is None else ""
-        lines = [f"=== {change.path}{f' ({what})' if what else ''}"]
-        lines += [f"    {reason}" for reason in change.reasons]
-        parts.append("\n".join([*lines, change.diff()]))
+        lines = [f"=== {one_line(change.path)}{f' ({what})' if what else ''}"]
+        lines += [f"    {one_line(reason)}" for reason in change.reasons]
+        parts.append("\n".join([*lines, printable(change.diff())]))
     return "\n\n".join(parts) or "No file would change."
 
 
 def review_text(found: Review) -> str:
     run = found.run
     lines = [
-        f"Dream {run.id}, proposed {run.finished_at or run.started_at:%Y-%m-%d %H:%M} from "
-        f"{len(run.episodes_in)} session(s):",
+        f"Dream {run.id} in namespace {run.namespace}, proposed "
+        f"{run.finished_at or run.started_at:%Y-%m-%d %H:%M} from {len(run.episodes_in)} "
+        "session(s):",
         "",
     ]
     if found.stale:
         ops = [op for stage in (run.proposal or {}).get("stages", []) for op in stage["ops"]]
-        lines += [f"  {op.get('op')}: {op.get('reason')}" for op in ops]
-        return "\n".join([*lines, "", f"It can't be approved: {found.stale}."])
-    return "\n".join([*lines, changes_text(found.changes), "", NEXT_STEPS])
+        lines += [f"  {op.get('op')}: {one_line(op.get('reason'))}" for op in ops]
+        lines += ["", f"It can't be approved: {found.stale}."]
+        lines.append(f"  {_command(run)} --discard --redream")
+        return "\n".join(lines)
+    return "\n".join([*lines, changes_text(found.changes), "", next_steps(run)])
 
 
-NEXT_STEPS = """\
-Memory has not changed yet.
-  remfold review --approve            write these changes
-  remfold review --discard            drop them; its sessions count as dreamed
-  remfold review --discard --redream  drop them, and let the next dream read its sessions again"""
+def ns_option(namespace: str) -> str:
+    return shlex.quote(f"--namespace={namespace}")
+
+
+def _command(run: DreamRun) -> str:
+    # The ID, so that this settles the dream shown here and no later one.
+    return f"remfold review {ns_option(run.namespace)} --dream {run.id}"
+
+
+def next_steps(run: DreamRun) -> str:
+    return f"""\
+Memory has not changed yet. To write these changes:
+  {_command(run)} --approve
+To drop them, and count its sessions as dreamed (add --redream to dream them again):
+  {_command(run)} --discard"""

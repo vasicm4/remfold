@@ -3,6 +3,7 @@
 from remfold.core.episodes import EpisodeStore
 from remfold.core.files import FileStore
 from remfold.dream.pipeline import DreamReport
+from remfold.dream.review import one_line, printable
 from remfold.dream.runs import DreamRun, DreamRunStore
 
 
@@ -11,7 +12,7 @@ def _when(ts) -> str:  # noqa: ANN001
 
 
 def _run_line(run: DreamRun) -> str:
-    error = f"  ({run.error})" if run.error else ""
+    error = f"  ({one_line(run.error)})" if run.error else ""
     return (
         f"{run.id}  {_when(run.started_at)}  {run.status:<11} "
         f"{len(run.episodes_in)} session(s), {len(run.ops_applied)} applied, "
@@ -44,14 +45,15 @@ async def file_view(files: FileStore, ns: str, path: str) -> str:
     lines = []
     try:
         live = await files.read(ns, path)
-        lines += [f"{live.path} (version {live.version})", "", live.content.rstrip(), ""]
+        lines += [f"{live.path} (version {live.version})", "", printable(live.content.rstrip()), ""]
     except LookupError:
         lines += [f"{path}: no live file", ""]
     lines.append("History:")
     for v in history:
         run = f" (dream {v.dream_run_id})" if v.dream_run_id else ""
         lines.append(
-            f"  v{v.version:<3} {_when(v.created_at)}  {v.op:<8} by {v.changed_by}{run}: {v.reason}"
+            f"  v{v.version:<3} {_when(v.created_at)}  {v.op:<8} by {v.changed_by}{run}: "
+            f"{one_line(v.reason)}"
         )
     return "\n".join(lines)
 
@@ -59,7 +61,7 @@ async def file_view(files: FileStore, ns: str, path: str) -> str:
 def _op_line(op: dict) -> str:
     target = op.get("path") or op.get("source") or op.get("target")
     label = f"{op.get('stage', 'apply')} {op.get('index')}"
-    return f"[{label}] {op.get('op')} {target}: {op.get('reason')}"
+    return f"[{label}] {op.get('op')} {one_line(target)}: {one_line(op.get('reason'))}"
 
 
 def dream_view(run: DreamRun) -> str:
@@ -78,11 +80,12 @@ def dream_view(run: DreamRun) -> str:
     if run.proposal:
         lines.append("Proposed, not written:")
         for stage in run.proposal["stages"]:
-            for index, op in enumerate(stage["ops"]):
+            numbers = stage.get("numbers") or range(len(stage["ops"]))
+            for index, op in zip(numbers, stage["ops"], strict=True):
                 lines.append(f"  {_op_line({**op, 'stage': stage['stage'], 'index': index})}")
     lines.append("Rejected:")
     for op in run.ops_rejected:
-        lines.append(f"  {_op_line(op)}\n      error: {op.get('error')}")
+        lines.append(f"  {_op_line(op)}\n      error: {one_line(op.get('error'))}")
     if not run.ops_rejected:
         lines.append("  (none)")
     return "\n".join(lines)
@@ -93,12 +96,10 @@ def report_summary(report: DreamReport) -> str:
         return f"{report.namespace}: skipped, {report.skipped}"
     run = report.run
     assert run is not None
-    applied = len(report.applied.applied) if report.applied else 0
-    rejected = len(report.applied.rejected) if report.applied else 0
-    if report.consolidated:
-        applied += len(report.consolidated.applied)
-        rejected += len(report.consolidated.rejected)
-    error = f"; {run.error}" if run.error else ""
+    stages = run.proposal["stages"] if run.proposal else []
+    applied = len(run.ops_applied) + sum(len(stage["ops"]) for stage in stages)
+    rejected = len(run.ops_rejected)
+    error = f"; {one_line(run.error)}" if run.error else ""
     done = "proposed" if run.status == "proposed" else "applied"
     return (
         f"{report.namespace}: dream {run.id} {run.status}: {len(report.episodes)} session(s), "

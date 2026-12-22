@@ -152,14 +152,17 @@ class Remfold:
         """The dream waiting for review in `namespace`, with what it would change."""
         return await review(self.files, namespace)
 
-    async def approve_dream(self, namespace: str) -> DreamRun:
+    async def approve_dream(self, namespace: str, run_id: UUID | None = None) -> DreamRun:
         """Write the waiting dream's changes. Raises `NoProposal`, or
-        `StaleProposal` if memory has changed under it."""
-        return await approve(self.files, namespace)
+        `StaleProposal` if memory has changed under it. Pass the `run_id` of the
+        dream that was reviewed, in case another one waits by now."""
+        return await approve(self.files, namespace, run_id)
 
-    async def discard_dream(self, namespace: str, *, redream: bool = False) -> DreamRun:
+    async def discard_dream(
+        self, namespace: str, run_id: UUID | None = None, *, redream: bool = False
+    ) -> DreamRun:
         """Drop the waiting dream. Its sessions count as dreamed, unless `redream`."""
-        return await discard(self.files, namespace, redream=redream)
+        return await discard(self.files, namespace, run_id, redream=redream)
 
     async def forget(
         self,

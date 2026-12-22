@@ -377,6 +377,10 @@ Known and left for later:
     - A rewritten transcript lost its new lines silently. Each logged session now keeps a hash of its last line, to go on from there or to say that it can't tell.
     - Also: the same session in two folders, symlinked projects, unreadable folders, counts taken before the file grew, search showing dates in the server's time zone.
     - An option given an empty value was ignored in every command, so `forget --all --namespace "$UNSET"` meant the default namespace.
+  - **Dream review:**
+    - The printed commands left out the namespace, and could settle a later dream than the one shown. They name both now (`--dream ID`).
+    - Line breaks in a reason and escape sequences in memory could fake or hide part of the review, and a U+2028 swapped for a line break showed no diff. `review` and `inspect` now escape what is not printable.
+    - Operations kept other numbers than in a direct dream; a dream whose changes cancel out claimed to have applied them; a forgotten session's text stayed in the rejected operations.
 
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 

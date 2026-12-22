@@ -257,7 +257,8 @@ remfold review --discard            # drop it (--redream to dream its sessions a
 
 `REMFOLD_DREAM_REVIEW=true` makes every dream wait like this, the worker's too. One proposal waits
 at a time, and no other dream runs in that memory until it is settled. If a file it touches changes
-in the meantime, it can't be approved any more: discard it with `--redream` and dream again. From
+in the meantime, it can't be approved any more: discard it with `--redream` and dream again. The
+commands printed under a proposal name it with `--dream <id>`, so they never settle a later one. From
 Python: `memory.dream(ns, review=True)`, `memory.review(ns)`, `memory.approve_dream(ns)` and
 `memory.discard_dream(ns)`.
 

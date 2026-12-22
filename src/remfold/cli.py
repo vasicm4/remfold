@@ -106,6 +106,9 @@ def build_parser() -> argparse.ArgumentParser:
     settle.add_argument("--approve", action="store_true", help="write its changes to memory")
     settle.add_argument("--discard", action="store_true", help="drop its changes")
     review.add_argument(
+        "--dream", metavar="ID", help="only if this is the dream that waits, not a later one"
+    )
+    review.add_argument(
         "--redream",
         action="store_true",
         help="with --discard: let the next dream take its sessions again",
@@ -317,7 +320,7 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
 
 def _cmd_dream(args: argparse.Namespace) -> int:
     async def go() -> int:
-        from remfold.dream.review import NEXT_STEPS, changes_text
+        from remfold.dream.review import changes_text, next_steps
         from remfold.inspect import report_summary
 
         memory = await _connect(run_worker=True)
@@ -332,7 +335,7 @@ def _cmd_dream(args: argparse.Namespace) -> int:
                 report = await memory.dream(ns, consolidate=args.consolidate, review=args.review)
                 print(report_summary(report))
                 if report.run and report.run.status == "proposed":
-                    print(f"\n{changes_text(report.changes)}\n\n{NEXT_STEPS}")
+                    print(f"\n{changes_text(report.changes)}\n\n{next_steps(report.run)}")
                 failed |= bool(report.run and report.run.status == "failed")
             await memory.flush(max_wait=120)  # embed the new memory lines before exiting
             return 1 if failed else 0
@@ -347,18 +350,19 @@ def _cmd_review(args: argparse.Namespace) -> int:
         return _fail("review", "--redream goes with --discard")
 
     async def go() -> int:
-        from remfold.dream.review import review_text
+        from remfold.dream.review import ns_option, review_text
 
         ns = _namespace(args)
+        dream = _uuid(args.dream) if args.dream else None
         memory = await _connect(run_worker=args.approve)
         try:
             if args.approve:
-                run = await memory.approve_dream(ns)
+                run = await memory.approve_dream(ns, dream)
                 print(f"Approved dream {run.id}: {len(run.ops_applied)} operation(s) applied.")
-                print(f"To undo it: remfold rollback --dream {run.id}")
+                print(f"To undo it: remfold rollback {ns_option(ns)} --dream {run.id}")
                 await memory.flush(max_wait=120)
             elif args.discard:
-                run = await memory.discard_dream(ns, redream=args.redream)
+                run = await memory.discard_dream(ns, dream, redream=args.redream)
                 then = "will be dreamed again" if args.redream else "count as dreamed"
                 print(f"Discarded dream {run.id}. Its {len(run.episodes_in)} session(s) {then}.")
             elif found := await memory.review(ns):
