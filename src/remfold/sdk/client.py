@@ -12,11 +12,14 @@ written through one is the same row the others read.
 
 import asyncio
 import logging
+import sqlite3
 from typing import Any
+from uuid import UUID
 
 from psycopg_pool import AsyncConnectionPool
 
 from remfold.config import Settings, get_settings
+from remfold.core.cache import CACHE_FILE, DiskCache
 from remfold.core.db import open_pool
 from remfold.core.embed_queue import EmbeddingWorker
 from remfold.core.episodes import EpisodeStore
@@ -25,6 +28,7 @@ from remfold.core.llm import ChatModel, Embedder, LLMError, get_chat_model, get_
 from remfold.core.migrate import migrate
 from remfold.core.search import Searcher
 from remfold.dream.pipeline import Dreamer, DreamReport
+from remfold.forget import ForgetReport, Redactor, forget
 from remfold.plugins import DEFAULT_INLINE_CHARS, MemoryPlugin, build_memory_prompt
 from remfold.tools import MemoryTools
 
@@ -128,6 +132,48 @@ class Remfold:
     ) -> DreamReport:
         """Dream now: fold the sessions not yet dreamed into `namespace`'s memory."""
         return await self.dreamer(chat).dream(namespace, consolidate=consolidate)
+
+    async def forget(
+        self,
+        namespace: str,
+        *,
+        text: str | None = None,
+        session: UUID | None = None,
+        everything: bool = False,
+        dry_run: bool = True,
+    ) -> ForgetReport:
+        """Erase a text, a session or everything from `namespace`, for good. With
+        `dry_run`, the default, only report what would go. See `remfold.forget`.
+
+        A text is also removed from this machine's cache of model replies. The
+        cache does not say whose a reply is, so the other two leave it alone.
+        """
+        report = await forget(
+            self.files,
+            namespace,
+            text=text,
+            session=session,
+            everything=everything,
+            dry_run=dry_run,
+        )
+        if not dry_run and self.worker:
+            self.worker.notify()  # redacted text needs new embeddings
+        if text is not None:
+            try:
+                report.cache_entries = await asyncio.to_thread(self._forget_cached, text, dry_run)
+            except sqlite3.Error as exc:
+                report.cache_error = str(exc)
+        return report
+
+    def _forget_cached(self, text: str, dry_run: bool) -> int:
+        directory = self.settings.cache_dir
+        if directory is None or not (directory / CACHE_FILE).exists():
+            return 0
+        cache = DiskCache(directory)
+        try:
+            return cache.forget(Redactor(text).found_in, dry_run=dry_run)
+        finally:
+            cache.close()
 
     async def flush(self, max_wait: float | None = 60.0) -> bool:
         """Embed everything waiting, so it can be found by meaning straight away.

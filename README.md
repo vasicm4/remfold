@@ -222,6 +222,35 @@ remfold export --out ./memory       # the memory as plain markdown files
 
 The worker also closes sessions idle for `REMFOLD_EPISODE_IDLE_HOURS` (default 12), so a crashed agent's session still gets dreamed. From Python, call `await memory.dream("alice")`.
 
+## Forgetting
+
+`delete_memory` changes the current files only: the text stays in past sessions, which search
+still returns, and in the file history, which a rollback restores. To erase something for good:
+
+```bash
+remfold forget --text "12 Elm Street"   # replaced by [forgotten] wherever it is stored
+remfold forget --session <id>           # one session's steps and summary
+remfold forget --all                    # everything in the namespace
+```
+
+Each command only shows what would go; add `--yes` to erase. **There is no undo.** From Python,
+call `await memory.forget("alice", text="12 Elm Street", dry_run=False)`. It is not one of the
+agent's tools, because the tool call would itself be logged with the text in it.
+
+What to know before relying on it:
+
+- `--text` matches literally, in any letter case. It does not find a paraphrase, so check with
+  `remfold inspect` and run it again for other wordings. If a file's *path* contains the text, it
+  is reported, not renamed.
+- `--session` leaves the facts that dreams took from the session. It lists those dreams and the
+  files they changed.
+- A Claude Code session is logged when it ends, so forget after it ends. After `--all`, resuming
+  an old session logs its whole transcript again.
+- `--text` also cleans this machine's cache of model replies (`REMFOLD_CACHE_DIR`). `--session`
+  and `--all` can't tell whose a cached reply is, so they leave it and print where it is.
+- Database backups, exported files, Claude Code's own transcripts and your model provider's logs
+  are out of reach. Postgres reuses the old rows' disk space after its next vacuum.
+
 ## Benchmarks
 
 ```bash

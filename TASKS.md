@@ -294,6 +294,20 @@ Known and left for later:
   - Checked locally: the 0.1.0 wheel in a clean Python 3.12 venv passes the same smoke test.
   - Released on Dec 18: 0.1.0 from the release-prep commit, then 0.1.1 with the per-session dreaming fix, `inspect --dream last`, the banner and the hosted quickstart. The first `v0.1.1` tag pointed at a commit still versioned 0.1.0 and the workflow's tag check stopped it before building; the tag was moved to the version-bump commit. `pip install remfold==0.1.1` checked in a clean venv.
 
+## After v0.1
+
+- [x] **T31 `remfold forget`:** erase a text, a session or a whole namespace for good · ← T21
+  - Done when a forgotten text is in no table, and neither search, rollback nor the next dream brings it back
+  - Why: `delete_memory` only changes the current files. Reproduced first: after it, `search_memory` still returned the text from the old session, and `rollback --force` wrote it back into the file. `0001_init.sql` had the `remfold.allow_purge` opt-in for this, but nothing used it.
+  - Notes:
+    - `src/remfold/forget.py`. Everything in Postgres happens in one transaction, under the namespace's dream lock (now `dream_lock()` in `dream/pipeline.py`): a dream under way has already read the old text and would write it back. Without `--yes` it runs the same code and only counts.
+    - Migration 0004 makes the two append-only update guards honour `remfold.allow_purge`, as the delete guard did.
+    - History is redacted in place, with no new version, so a rollback restores redacted text. Redacted steps and lines lose their embedding and get a new one.
+    - The text is also matched in its JSON-escaped form, two levels deep, since tool calls are logged as JSON.
+    - A forgotten session keeps its row with `transcript_lines` and `claude_session_id`. Without them, resuming that Claude Code session would log all of it again. For the same reason `--text` never changes those values.
+    - The cache of model replies has no namespace, so only `--text` cleans it.
+  - Not done, needs a decision: `delete_memory`'s description could tell the agent that past sessions keep the text and to point the user to `remfold forget`. It would change the benchmark agent's prompt and its cached runs.
+
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 
 ## Gaps found in the original plan
