@@ -65,8 +65,8 @@ class Settings(BaseSettings):
 
     cache_dir: Path | None = Field(default_factory=default_cache_dir)
     """Where LLM and embedding responses are cached on disk. Set it empty
-    (REMFOLD_CACHE_DIR=) to turn caching off. Embeddings are always cached;
-    chat calls only at temperature 0."""
+    (REMFOLD_CACHE_DIR=) to turn caching off; a leading ~ is your home folder.
+    Embeddings are always cached; chat calls only at temperature 0."""
 
     llm_timeout: float = Field(default=600.0, gt=0)
     """Seconds before a chat call is abandoned."""
@@ -98,7 +98,10 @@ class Settings(BaseSettings):
     @field_validator("cache_dir", mode="before")
     @classmethod
     def _empty_means_off(cls, value: object) -> object:
-        return None if isinstance(value, str) and not value.strip() else value
+        if isinstance(value, str) and not value.strip():
+            return None
+        # No shell expands a ~ in a .env file.
+        return Path(value).expanduser() if isinstance(value, str | Path) else value
 
 
 def export_api_keys(env_file: str | Path = ".env") -> list[str]:

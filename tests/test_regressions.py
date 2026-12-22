@@ -514,3 +514,76 @@ async def test_rollback_ignores_a_path_the_dream_only_passed_through(
     result = await rollback_dream(files, REVIEW_NS, run.id)  # leaves tmp.md alone: no conflict
     assert result.removed == ["kept.md"]
     assert (await files.read(REVIEW_NS, "tmp.md")).content == "- written by the user\n"
+
+
+def test_transcript_lines_end_only_at_newlines(tmp_path: Path) -> None:
+    from remfold.claude_hooks import parse_transcript, read_transcript
+
+    texts = ["use\u2028tabs", "next\x85line", "plain"]
+    records = [{"type": "user", "message": {"content": t}} for t in texts]
+    path = tmp_path / "t.jsonl"
+    path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), "utf-8")
+    lines = read_transcript({"session_id": "s1", "transcript_path": str(path)})
+    assert lines is not None and len(lines) == 3  # no extra line for the final newline
+    assert [s.content for s in parse_transcript(lines)] == texts
+
+
+async def test_half_an_emoji_does_not_lose_the_step(pool: AsyncConnectionPool) -> None:
+    episodes = EpisodeStore(pool)
+    plugin = MemoryPlugin(REVIEW_NS, episodes=episodes, files=FileStore(pool), strict=True)
+    start = await plugin.on_session_start()
+    await plugin.on_step(Role.USER, json.loads('"cut \\ud83d here, whole \\ud83d\\ude00"'))
+    [step] = await episodes.list_steps(start.episode_id)
+    assert step.content == "cut \ufffd here, whole \U0001f600"
+
+
+async def test_a_session_resumed_after_the_idle_close_is_still_logged(
+    pool: AsyncConnectionPool,
+) -> None:
+    episodes = EpisodeStore(pool)
+    plugin = MemoryPlugin(REVIEW_NS, episodes=episodes, files=FileStore(pool))
+    start = await plugin.on_session_start({"harness": "test"})
+    await plugin.on_step(Role.USER, "before the break")
+    assert await episodes.close_idle(timedelta(0)) == [start.episode_id]
+
+    await asyncio.gather(*(plugin.on_step(Role.USER, f"after {i}") for i in range(3)))
+    follow_on = plugin.episode_id
+    assert follow_on is not None and follow_on != start.episode_id
+    assert len(await episodes.list_steps(follow_on)) == 3  # one follow-on, not three
+    ended = await plugin.on_session_end()
+    assert ended is not None and ended.metadata["continues"] == str(start.episode_id)
+    assert len(await episodes.undreamed(REVIEW_NS)) == 2
+
+
+async def test_structured_tool_results_keep_their_letters(pool: AsyncConnectionPool) -> None:
+    episodes = EpisodeStore(pool)
+    plugin = MemoryPlugin(REVIEW_NS, episodes=episodes, files=FileStore(pool), strict=True)
+    start = await plugin.on_session_start()
+    await plugin.on_tool_result("lookup", {"city": "Niš"})
+    [step] = await episodes.list_steps(start.episode_id)
+    assert step.content == '{"city": "Niš"}'
+
+
+def test_hook_with_invalid_settings_does_not_fail_the_session(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    from remfold.cli import main
+    from remfold.config import get_settings
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REMFOLD_EMBEDDING_DIM", "3072")
+    monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
+    get_settings.cache_clear()
+    try:
+        assert main(["hook", "session-start"]) == 0
+    finally:
+        get_settings.cache_clear()
+    assert "remfold hook session-start:" in capsys.readouterr().err
+
+
+def test_cache_dir_expands_the_home_folder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from remfold.config import Settings
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("REMFOLD_CACHE_DIR", "~/cache")
+    assert Settings(_env_file=None).cache_dir == tmp_path / "cache"

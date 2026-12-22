@@ -154,7 +154,11 @@ def read_transcript(payload: dict[str, Any]) -> list[str] | None:
     transcript = payload.get("transcript_path")
     if not payload.get("session_id") or not transcript or not Path(transcript).is_file():
         return None
-    return Path(transcript).read_text(encoding="utf-8", errors="replace").splitlines()
+    text = Path(transcript).read_text(encoding="utf-8", errors="replace")
+    # Not splitlines(): it also splits at U+2028, U+0085 and others, which JSON
+    # may hold unescaped inside a string.
+    lines = text.split("\n")
+    return lines[:-1] if lines[-1] == "" else lines
 
 
 async def session_end(namespace: str, payload: dict[str, Any], lines: list[str]) -> int:
@@ -198,15 +202,19 @@ async def session_end(namespace: str, payload: dict[str, Any], lines: list[str])
         await memory.close()
 
 
-def run_hook(event: str, namespace: str, stdin: str) -> int:
-    """Entry point for `remfold hook <event>`. Always returns 0."""
+def run_hook(event: str, namespace: str | None, stdin: str) -> int:
+    """Entry point for `remfold hook <event>`. Always returns 0. Without a
+    `namespace`, the one from settings is used."""
     import asyncio
+
+    from remfold.config import get_settings
 
     try:
         payload = json.loads(stdin) if stdin.strip() else {}
     except ValueError:
         payload = {}
     try:
+        namespace = namespace or get_settings().namespace  # may raise: bad settings
         if event == "session-start":
             out = asyncio.run(session_start(namespace, payload))
             if out:
