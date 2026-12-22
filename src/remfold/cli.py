@@ -1,6 +1,6 @@
 """Command-line entry point:
 
-remfold init | mcp | hook | dream | worker | inspect | rollback | forget | export
+remfold init | mcp | hook | backfill | dream | worker | inspect | rollback | forget | export
 """
 
 import argparse
@@ -33,6 +33,23 @@ def build_parser() -> argparse.ArgumentParser:
     hook.add_argument("event", choices=("session-start", "session-end"))
     hook.add_argument("--namespace", help="whose memory; overrides REMFOLD_NAMESPACE")
     hook.set_defaults(func=_cmd_hook)
+
+    backfill = sub.add_parser("backfill", help="log the Claude Code sessions from before Remfold")
+    _ns_arg(backfill)
+    backfill.add_argument(
+        "--path", metavar="DIR", help="the transcripts (default: ~/.claude/projects)"
+    )
+    backfill.add_argument("--project", metavar="DIR", help="only sessions run in this folder")
+    backfill.add_argument("--since", metavar="YYYY-MM-DD", help="only sessions active since then")
+    backfill.add_argument(
+        "--dream-old",
+        action="store_true",
+        help="also dream sessions older than those already dreamed",
+    )
+    backfill.add_argument(
+        "--yes", action="store_true", help="log them; without it, only show what would be logged"
+    )
+    backfill.set_defaults(func=_cmd_backfill)
 
     dream = sub.add_parser("dream", help="dream now: fold new sessions into memory")
     _ns_arg(dream)
@@ -179,6 +196,40 @@ def _uuid(value: str, what: str = "dream"):  # noqa: ANN202
         return UUID(value)
     except ValueError:
         raise ValueError(f"not a {what} ID: {value!r}") from None
+
+
+def _cmd_backfill(args: argparse.Namespace) -> int:
+    from datetime import datetime
+    from pathlib import Path
+
+    from remfold.backfill import backfill, claude_projects_dir, report_text
+
+    folder = Path(args.path).expanduser() if args.path else claude_projects_dir()
+
+    async def go() -> int:
+        try:
+            since = datetime.fromisoformat(args.since).astimezone() if args.since else None
+        except ValueError:
+            raise ValueError(f"--since is not a date: {args.since!r}") from None
+        memory = await _connect(run_worker=args.yes, init_schema=args.yes)
+        try:
+            report = await backfill(
+                memory,
+                _namespace(args),
+                folder,
+                project=Path(args.project) if args.project else None,
+                since=since,
+                dream_old=args.dream_old,
+                dry_run=not args.yes,
+            )
+            print(report_text(report))
+            if args.yes and report.sessions and not await memory.flush(max_wait=120):
+                print("Search finds them by keyword now, and by meaning once they are embedded.")
+            return 1 if report.failed else 0
+        finally:
+            await memory.close()
+
+    return _run("backfill", go())
 
 
 def _cmd_dream(args: argparse.Namespace) -> int:

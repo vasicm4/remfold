@@ -17,14 +17,17 @@ import logging
 import os
 import sys
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from remfold.core.episodes import Role
+from remfold.core.episodes import NewStep, Role
 from remfold.plugins import cap_step
 
 if TYPE_CHECKING:
+    from psycopg import AsyncConnection
+
     from remfold.sdk.client import Remfold
 
 log = logging.getLogger("remfold.hooks")
@@ -40,6 +43,15 @@ class TranscriptStep:
     role: Role
     content: str
     metadata: dict[str, Any] = field(default_factory=dict)
+    at: datetime | None = None
+
+
+def _time_of(record: dict[str, Any]) -> datetime | None:
+    try:
+        at = datetime.fromisoformat(record["timestamp"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=UTC)
 
 
 def _text_of(content: Any) -> str:
@@ -78,10 +90,9 @@ def parse_transcript(lines: Iterable[str]) -> list[TranscriptStep]:
         if not isinstance(message, dict):
             continue
         content = message.get("content")
-        if record["type"] == "user":
-            steps.extend(_user_steps(content))
-        else:
-            steps.extend(_assistant_steps(content))
+        found = _user_steps(content) if record["type"] == "user" else _assistant_steps(content)
+        at = _time_of(record)
+        steps.extend(replace(step, at=at) for step in found)
     return [s for s in steps if s.content.strip()]
 
 
@@ -154,7 +165,11 @@ def read_transcript(payload: dict[str, Any]) -> list[str] | None:
     transcript = payload.get("transcript_path")
     if not payload.get("session_id") or not transcript or not Path(transcript).is_file():
         return None
-    text = Path(transcript).read_text(encoding="utf-8", errors="replace")
+    return read_lines(Path(transcript))
+
+
+def read_lines(transcript: Path) -> list[str]:
+    text = transcript.read_text(encoding="utf-8", errors="replace")
     # Not splitlines(): it also splits at U+2028, U+0085 and others, which JSON
     # may hold unescaped inside a string.
     lines = text.split("\n")
@@ -163,22 +178,55 @@ def read_transcript(payload: dict[str, Any]) -> list[str] | None:
 
 async def session_end(namespace: str, payload: dict[str, Any], lines: list[str]) -> int:
     """Log the transcript's new lines as a closed episode. Returns the steps logged."""
-    session_id = str(payload["session_id"])
     memory = await _connect()
     try:
-        async with memory.pool.connection() as conn:
-            row = await (
-                await conn.execute(
-                    """
-                    SELECT coalesce(max((metadata->>'transcript_lines')::int), 0)
-                    FROM episodes
-                    WHERE namespace = %s AND metadata->>'source' = %s
-                      AND metadata->>'claude_session_id' = %s
-                    """,
-                    (namespace, SOURCE, session_id),
-                )
-            ).fetchone()
-        start = row[0] if row else 0
+        return await log_transcript(
+            memory,
+            namespace,
+            str(payload["session_id"]),
+            lines,
+            {"cwd": payload.get("cwd"), "end_reason": payload.get("reason")},
+        )
+    finally:
+        await memory.close()
+
+
+async def logged_lines(conn: "AsyncConnection", namespace: str) -> dict[str, int]:
+    """How many transcript lines of each Claude Code session are logged already."""
+    rows = await (
+        await conn.execute(
+            """
+            SELECT metadata->>'claude_session_id', max((metadata->>'transcript_lines')::int)
+            FROM episodes
+            WHERE namespace = %s AND metadata->>'source' = %s
+              AND metadata ? 'claude_session_id' AND metadata ? 'transcript_lines'
+            GROUP BY 1
+            """,
+            (namespace, SOURCE),
+        )
+    ).fetchall()
+    return dict(rows)
+
+
+async def log_transcript(
+    memory: "Remfold",
+    namespace: str,
+    session_id: str,
+    lines: list[str],
+    metadata: dict[str, Any],
+    *,
+    dreamed: bool = False,
+) -> int:
+    """Log the lines of a session's transcript that are not logged yet, as one
+    closed episode. Returns the number of steps logged."""
+    async with memory.pool.connection() as conn, conn.transaction():
+        # Held until the episode is stored: the hook and a backfill may get to
+        # the same session at once, and both would find its lines not logged.
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended('remfold.transcript:' || %s, 0))",
+            (f"{namespace}:{session_id}",),
+        )
+        start = (await logged_lines(conn, namespace)).get(session_id, 0)
         steps = parse_transcript(lines[start:])
         if not steps:
             return 0
@@ -187,19 +235,17 @@ async def session_end(namespace: str, payload: dict[str, Any], lines: list[str])
         # next session end logs the same lines again.
         await memory.episodes.log_episode(
             namespace,
-            [(step.role, cap_step(step.content), step.metadata) for step in steps],
+            [NewStep(step.role, cap_step(step.content), step.metadata, step.at) for step in steps],
             {
                 "source": SOURCE,
                 "claude_session_id": session_id,
-                "cwd": payload.get("cwd"),
                 "transcript_from": start,
                 "transcript_lines": len(lines),
-                "end_reason": payload.get("reason"),
+                **metadata,
             },
+            dreamed=dreamed,
         )
-        return len(steps)
-    finally:
-        await memory.close()
+    return len(steps)
 
 
 def run_hook(event: str, namespace: str | None, stdin: str) -> int:

@@ -329,6 +329,16 @@ Known and left for later:
     - Checked on about 6,000 steps of real Claude Code sessions: the matches were passwords, keys and database URLs, with a few harmless ones (`TMP_KEY`). In LoCoMo only image links match, which the benchmark doesn't read, so its results are not affected. LongMemEval has a few sample database URLs.
   - Known limits: a secret with no telling shape or name is missed, and `add_memory` is not masked.
 
+- [x] **T34 `remfold backfill`:** log the Claude Code sessions from before Remfold was set up · ← T33
+  - Done when past transcripts are searchable and dreamed with their own dates, and a second run adds nothing
+  - Also fixes a bug: the session-end hook dated a session by when it ended, and every step the same. Dreaming works out "yesterday" from the session's start, so a session left open overnight gave wrong dates. Steps now keep the transcript's own times, and the session starts and ends with its first and last one.
+  - Notes:
+    - `log_transcript` in `claude_hooks.py` is shared by the hook and `backfill.py`, under a lock per session, so both at once log a session once.
+    - Like `forget`, it only reports without `--yes`. It never dreams by itself.
+    - Consolidation takes the latest dream's changes for the newest facts. So after the first dream, sessions older than the newest dreamed one are stored as dreamed: searchable, but not able to overwrite a newer fact. `--dream-old` overrides it.
+    - Left out: transcripts changed in the last hour (the session may be running, and its hook will log it) and subagents' transcripts, as in the hook.
+  - Known limit: a session that spans several days is still dreamed under its first date.
+
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 
 ## Gaps found in the original plan
