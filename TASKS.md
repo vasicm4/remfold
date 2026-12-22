@@ -309,6 +309,15 @@ Known and left for later:
   - Ships in 0.1.3. It merged after 0.1.2 was published, so 0.1.2 does not have it.
   - Not done, needs a decision: `delete_memory`'s description could tell the agent that past sessions keep the text and to point the user to `remfold forget`. It would change the benchmark agent's prompt and its cached runs.
 
+- [x] **T32 Update notice:** tell people at a terminal that a newer version is on PyPI
+  - Done when an outdated install says so and how to upgrade, and no command gets slower, noisier or fails because of it
+  - Notes:
+    - `src/remfold/update_check.py`. A background lookup at most once a day (the date is in `update-check.json` in the cache folder), at most 2s of waiting at the end of the command, one line on stderr. Any failure is silent.
+    - Never for `mcp` and `hook`: other programs read their output. `worker` shows it at the start, since it runs until stopped.
+    - A clone (editable install) is told to `git pull`, anything else to use pip or uvx. Development builds are not compared.
+    - Off with `REMFOLD_UPDATE_CHECK=false`, and when the cache is off, as there is nowhere to remember the date.
+  - Known limits: versions up to 0.1.3 don't have the check, and someone who only uses the MCP server never sees the notice.
+
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 
 ## Gaps found in the original plan

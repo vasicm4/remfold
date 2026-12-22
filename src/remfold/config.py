@@ -68,6 +68,11 @@ class Settings(BaseSettings):
     (REMFOLD_CACHE_DIR=) to turn caching off; a leading ~ is your home folder.
     Embeddings are always cached; chat calls only at temperature 0."""
 
+    update_check: bool = True
+    """Ask PyPI, at most once a day, whether a newer Remfold is out, and say so
+    after a command run in a terminal. The date is kept in cache_dir, so turning
+    that off turns this off too."""
+
     llm_timeout: float = Field(default=600.0, gt=0)
     """Seconds before a chat call is abandoned."""
 

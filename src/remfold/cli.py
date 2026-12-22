@@ -411,7 +411,18 @@ def main(argv: list[str] | None = None) -> int:
         print_banner(sys.stdout)
         parser.print_help()
         return 0
-    return args.func(args)
+    if args.command in ("mcp", "hook"):  # started by other programs, which read their output
+        return args.func(args)
+
+    from remfold.update_check import start_check
+
+    show_notice = start_check()
+    if args.command == "worker":  # runs until stopped, so the end is too late
+        show_notice()
+        return args.func(args)
+    code = args.func(args)
+    show_notice()
+    return code
 
 
 if __name__ == "__main__":
