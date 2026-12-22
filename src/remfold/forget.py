@@ -14,10 +14,10 @@ an agent tool either: the call itself would be logged, with the text in it.
 
 import json
 import re
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any
 from uuid import UUID
 
 from psycopg import AsyncConnection
@@ -26,6 +26,7 @@ from psycopg.types.json import Jsonb
 from remfold.core.episodes import EpisodeNotFound
 from remfold.core.files import FileBatch, FileStore, MemoryFile, normalize_text
 from remfold.core.index import summarize
+from remfold.core.redact import Rewriter, SecretRedactor
 from remfold.dream.pipeline import dream_lock
 
 MARKER = "[forgotten]"
@@ -56,6 +57,7 @@ class ForgetReport:
     paths_kept: list[str] = field(default_factory=list)  # paths that contain the text
     read_by: list[UUID] = field(default_factory=list)  # dreams that read the session
     derived: list[str] = field(default_factory=list)  # files those dreams changed
+    secrets: Counter[str] = field(default_factory=Counter)  # what was masked, by kind
     cache_entries: int = 0
     cache_error: str | None = None  # the database is done, the cache is not
 
@@ -79,7 +81,7 @@ def _json_forms(text: str) -> set[str]:
     return {json.dumps(text, ensure_ascii=ascii_)[1:-1] for ascii_ in (False, True)}
 
 
-class Redactor:
+class Redactor(Rewriter):
     """Replaces every occurrence of a text, whatever its letter case.
 
     Tool calls are logged as JSON, and their arguments may hold JSON again, so
@@ -100,23 +102,6 @@ class Redactor:
     def text(self, value: str) -> str:
         return self._pattern.sub(lambda _: MARKER, value)
 
-    def json(self, value: Any, keep: frozenset[str] = frozenset()) -> Any:
-        """`value` with the text replaced in every string, keys included, but
-        for the values under the keys in `keep`."""
-        if isinstance(value, str):
-            return self.text(value)
-        if isinstance(value, list):
-            return [self.json(v, keep) for v in value]
-        if isinstance(value, dict):
-            return {
-                k if k in keep else self.text(k): v if k in keep else self.json(v, keep)
-                for k, v in value.items()
-            }
-        return value
-
-    def found_in(self, value: Any) -> bool:
-        return self.json(value) != value
-
 
 # ---------------------------------------------------------------- forgetting
 
@@ -127,24 +112,31 @@ async def forget(
     *,
     text: str | None = None,
     session: UUID | None = None,
+    secrets: bool = False,
     everything: bool = False,
     dry_run: bool = True,
 ) -> ForgetReport:
-    """Erase one of `text`, `session` or `everything` from `namespace`.
+    """Erase one of `text`, `session`, `secrets` or `everything` from `namespace`.
 
     - `text` is replaced by `[forgotten]` wherever it was stored. The match is
       literal, in any letter case: a paraphrase is not found.
     - `session` loses its steps and summary. Facts that dreams took from it stay;
       the report names the dreams that read it and the files they changed.
+    - `secrets` are masked wherever they were stored, as new steps are when they
+      are logged. For what was logged before that, or with it turned off.
     - `everything` deletes every row of the namespace.
 
     With `dry_run` nothing changes, and the report says what would.
     """
-    if (text is not None) + (session is not None) + everything != 1:
-        raise ValueError("give exactly one of a text, a session or everything")
+    if (text is not None) + (session is not None) + secrets + everything != 1:
+        raise ValueError("give exactly one of a text, a session, secrets or everything")
     report = ForgetReport(namespace, dry_run)
     if text is not None:
         work = partial(_forget_text, report=report, r=Redactor(text))
+    elif secrets:
+        redactor = SecretRedactor()
+        report.secrets = redactor.found
+        work = partial(_forget_text, report=report, r=redactor)
     elif session is not None:
         work = partial(_forget_session, report=report, session=session)
     else:
@@ -187,7 +179,7 @@ async def _rewrite(
     return len(changed)
 
 
-async def _forget_text(batch: FileBatch, report: ForgetReport, r: Redactor) -> None:
+async def _forget_text(batch: FileBatch, report: ForgetReport, r: Rewriter) -> None:
     conn = batch.conn
 
     def maybe(value: str | None) -> str | None:
@@ -352,6 +344,9 @@ def report_text(report: ForgetReport, *, cache_path: str | None = None) -> str:
             f"{_count(report.cache_entries, 'cached model reply', 'cached model replies')}",
         ]
         lines += [f"  file {path}" for path in report.files]
+    if report.secrets:
+        lines.append("Secrets found, counting every copy:")
+        lines += [f"  {kind}: {n}" for kind, n in sorted(report.secrets.items())]
     if report.paths_kept:
         lines.append("Not changed, the text is in the path itself:")
         lines += [f"  {path}" for path in report.paths_kept]

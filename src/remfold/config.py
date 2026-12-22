@@ -68,6 +68,10 @@ class Settings(BaseSettings):
     (REMFOLD_CACHE_DIR=) to turn caching off; a leading ~ is your home folder.
     Embeddings are always cached; chat calls only at temperature 0."""
 
+    redact_secrets: bool = True
+    """Mask API keys, tokens and passwords in session steps before they are
+    stored. They are recognised by their shape, so an unusual one can slip by."""
+
     update_check: bool = True
     """Ask PyPI, at most once a day, whether a newer Remfold is out, and say so
     after a command run in a terminal. The date is kept in cache_dir, so turning

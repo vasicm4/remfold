@@ -26,6 +26,7 @@ from remfold.core.episodes import EpisodeStore
 from remfold.core.files import ChangedBy, FileStore
 from remfold.core.llm import ChatModel, Embedder, LLMError, get_chat_model, get_embedder
 from remfold.core.migrate import migrate
+from remfold.core.redact import Rewriter, SecretRedactor
 from remfold.core.search import Searcher
 from remfold.dream.pipeline import Dreamer, DreamReport
 from remfold.forget import ForgetReport, Redactor, forget
@@ -54,7 +55,9 @@ class Remfold:
         self.owns_pool = owns_pool
         self.worker = EmbeddingWorker(pool, embedder) if run_worker else None
         notify = self.worker.notify if self.worker else None
-        self.episodes = EpisodeStore(pool, on_append=notify)
+        self.episodes = EpisodeStore(
+            pool, on_append=notify, redact_secrets=self.settings.redact_secrets
+        )
         self.files = FileStore(pool, on_write=notify)
         self.searcher = Searcher(pool, embedder)
         if self.worker:
@@ -139,39 +142,45 @@ class Remfold:
         *,
         text: str | None = None,
         session: UUID | None = None,
+        secrets: bool = False,
         everything: bool = False,
         dry_run: bool = True,
     ) -> ForgetReport:
-        """Erase a text, a session or everything from `namespace`, for good. With
+        """Erase a text, a session, secrets or everything from `namespace`, for good. With
         `dry_run`, the default, only report what would go. See `remfold.forget`.
 
-        A text is also removed from this machine's cache of model replies. The
-        cache does not say whose a reply is, so the other two leave it alone.
+        Texts and secrets are also removed from this machine's cache of model
+        replies. The cache does not say whose a reply is, so the other two leave
+        it alone.
         """
         report = await forget(
             self.files,
             namespace,
             text=text,
             session=session,
+            secrets=secrets,
             everything=everything,
             dry_run=dry_run,
         )
         if not dry_run and self.worker:
             self.worker.notify()  # redacted text needs new embeddings
-        if text is not None:
+        if text is not None or secrets:
+            redactor = SecretRedactor() if text is None else Redactor(text)
             try:
-                report.cache_entries = await asyncio.to_thread(self._forget_cached, text, dry_run)
+                report.cache_entries = await asyncio.to_thread(
+                    self._forget_cached, redactor, dry_run
+                )
             except sqlite3.Error as exc:
                 report.cache_error = str(exc)
         return report
 
-    def _forget_cached(self, text: str, dry_run: bool) -> int:
+    def _forget_cached(self, redactor: Rewriter, dry_run: bool) -> int:
         directory = self.settings.cache_dir
         if directory is None or not (directory / CACHE_FILE).exists():
             return 0
         cache = DiskCache(directory)
         try:
-            return cache.forget(Redactor(text).found_in, dry_run=dry_run)
+            return cache.forget(redactor.found_in, dry_run=dry_run)
         finally:
             cache.close()
 
