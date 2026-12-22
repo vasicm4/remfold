@@ -235,7 +235,10 @@ async def log_transcript(
         # next session end logs the same lines again.
         await memory.episodes.log_episode(
             namespace,
-            [NewStep(step.role, cap_step(step.content), step.metadata, step.at) for step in steps],
+            [
+                NewStep(s.role, cap_step(memory.episodes.clean(s.content)), s.metadata, s.at)
+                for s in steps
+            ],
             {
                 "source": SOURCE,
                 "claude_session_id": session_id,

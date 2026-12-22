@@ -19,7 +19,8 @@ from remfold.core.fakes import FakeEmbedder
 from remfold.core.files import FileStore
 from remfold.core.redact import SECRET_MARKER, SecretRedactor
 from remfold.core.search import Searcher
-from remfold.forget import forget
+from remfold.forget import forget, report_text
+from remfold.plugins import MemoryPlugin
 from remfold.sdk.client import Remfold
 from tests.conftest import TEST_EMBEDDING_DIM as DIM
 from tests.test_dream_cli import cli_env  # noqa: F401  (a fixture)
@@ -71,6 +72,37 @@ def test_known_key_formats(token: str) -> None:
         ("export STRIPE_KEY='abcdef12'", "export STRIPE_KEY='[redacted]'"),
         ("PASSWORD=hunter\nUSER=bob", "PASSWORD=[redacted]\nUSER=bob"),
         ("     3\tDB_PASSWORD=p&ss,w0rd", "     3\tDB_PASSWORD=[redacted]"),
+        # Several in a row, and none hides the next.
+        (
+            "/o?access_token=abc123def&refresh_token=zyx98wvu",
+            "/o?access_token=[redacted]&refresh_token=[redacted]",
+        ),
+        ("/o?token=$T&api_key=abc123def", "/o?token=$T&api_key=[redacted]"),
+        (
+            "Server=db;Password=abc123def;AccountKey=zyx98wvu==;",
+            "Server=db;Password=[redacted];AccountKey=[redacted];",
+        ),
+        (
+            "--env API_KEY=abc123,REGION=us-east1",
+            "--env API_KEY=[redacted],REGION=us-east1",
+        ),
+        # Special characters.
+        ("DB_PASSWORD=$ecr3tPa55", "DB_PASSWORD=[redacted]"),
+        ("DB_PASSWORD=Xy7(kL9mm", "DB_PASSWORD=[redacted]"),
+        ('{"password": "%Kd92jsQ!"}', '{"password": "[redacted]"}'),
+        ('{"password": "correct horse battery 9"}', '{"password": "[redacted]"}'),
+        ("password: Ab1x)yz&9kk;Q", "password: [redacted]"),
+        ("postgresql://bob:p@ss9word@db/app", "postgresql://bob:[redacted]@db/app"),
+        ("postgresql://bob:%24ecr3t@db/app", "postgresql://bob:[redacted]@db/app"),
+        # Other ways to write it.
+        ("mysql --password 'hunter22'", "mysql --password '[redacted]'"),
+        ('["--token", "abc123def"]', '["--token", "[redacted]"]'),
+        ('environ["OPENAI_API_KEY"] = "abc123def"', 'environ["OPENAI_API_KEY"] = "[redacted]"'),
+        ('api_key: str = "abc123def456"', 'api_key: str = "[redacted]"'),
+        ("define('DB_PASSWORD', 'hunter22')", "define('DB_PASSWORD', '[redacted]')"),
+        ("- name: DB_PASSWORD\n  value: hunter22", "- name: DB_PASSWORD\n  value: [redacted]"),
+        ("DB_PASS=hunter22 MYSQL_PWD=hunter22", "DB_PASS=[redacted] MYSQL_PWD=[redacted]"),
+        ("POSTGRES_PASSWORD: correcthorse", "POSTGRES_PASSWORD: [redacted]"),
         ('{"api_key": "abcdef", "user": "bob"}', '{"api_key": "[redacted]", "user": "bob"}'),
         ('{"password":"","user":"bob"}', '{"password":"","user":"bob"}'),
         (r"{\"clientSecret\": \"abcdef\"}", r"{\"clientSecret\": \"[redacted]\"}"),
@@ -109,6 +141,13 @@ def test_assigned_secrets_keep_their_name(text: str, expected: str) -> None:
         "http://localhost:8080/path@home and git@github.com:me/repo.git",
         "commit 2f8a547b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f",
         "the bearer of this understanding-of-things",
+        '{"token": "Hello", "logprob": -0.12} "input_token": "NextToken"',
+        "const STORAGE_KEY = 'cart-items'; // Unexpected token: 'export'",
+        "private_key: ~/.ssh/id_ed25519 and SSH_KEY=/home/me/.ssh/id_rsa",
+        "token = response2.access_token",
+        'connect(password="password", api_key="MY_API_KEY")',
+        "login(user=user,password=password,timeout=30)",
+        "http://localhost:3000?email=bob@example.com",
         'grep -n "-----BEGIN" certs/ # looks for keys, then prints the whole line',
     ],
 )
@@ -122,6 +161,41 @@ def test_private_keys_that_were_numbered_or_cut() -> None:
     assert "MIIE" not in redact(numbered) and "Zm9v" not in redact(numbered)
     cut = "\n".join(lines[:3]) + "\n\nThen we went home."
     assert redact(cut) == f"{SECRET_MARKER}\n\nThen we went home."
+
+
+@pytest.mark.parametrize("prefix", ["# ", "| ", "-", "k.pem:", '"'])
+def test_private_keys_with_a_mark_before_each_line(prefix: str) -> None:
+    text = "\n".join(prefix + line for line in PEM.split("\n"))
+    assert redact(text) == prefix + SECRET_MARKER
+
+
+@pytest.mark.parametrize("value", ['Tr0ub"dor&3x', "a\\b1c2d3e4", "it's4secret", 'x9z8"'])
+def test_json_stays_json(value: str) -> None:
+    data = {"password": value, "user": "bob"}
+    clean = {"password": SECRET_MARKER, "user": "bob"}
+    assert json.loads(redact(json.dumps(data))) == clean
+    assert json.loads(json.loads(redact(json.dumps(json.dumps(data))))) == clean
+    header = json.dumps({"k": f"{BEGIN}\nNote: a header", "user": "bob"})
+    assert redact(header) == header
+
+
+def test_a_line_of_an_env_file_may_hold_a_quote() -> None:
+    assert redact('A=1\nDB_PASSWORD=ab"cd9912xx\nB=2') == "A=1\nDB_PASSWORD=[redacted]\nB=2"
+    assert redact("DB_PASSWORD=ab\\cd9912xx") == "DB_PASSWORD=[redacted]"
+
+
+def test_a_key_after_a_colour_code_or_an_escape() -> None:
+    assert redact(f"\x1b[32m{GITHUB}\x1b[0m") == f"\x1b[32m{SECRET_MARKER}\x1b[0m"
+    assert "abc123" not in redact(r"?a=1\u0026access_token=abc123def")
+
+
+def test_metadata_is_masked_by_its_keys() -> None:
+    given = {"password": "hunter22", "env": {"DB_PASSWORD": "hunter22"}, "n": {1: ("a", GITHUB)}}
+    assert SecretRedactor().json(given) == {
+        "password": SECRET_MARKER,
+        "env": {"DB_PASSWORD": SECRET_MARKER},
+        "n": {1: ["a", SECRET_MARKER]},
+    }
 
 
 def test_redacting_twice_changes_nothing() -> None:
@@ -156,6 +230,21 @@ async def test_no_secret_reaches_the_database(pool: AsyncConnectionPool) -> None
     await EmbeddingWorker(pool, FakeEmbedder(DIM)).drain()
     [hit, *_] = await Searcher(pool, FakeEmbedder(DIM)).search(NS, "deploys")
     assert hit.content == f"GH={SECRET_MARKER} for deploys"
+
+
+async def test_metadata_that_postgres_cannot_hold(pool: AsyncConnectionPool) -> None:
+    store = EpisodeStore(pool)
+    ep = await store.open_episode(NS)
+    step = await store.append_step(
+        ep.id, "tool_call", "x", {"nul": "a\0b", "half": "\ud83d", "nan": float("nan"), "n": {1: 2}}
+    )
+    assert step.metadata == {"nul": "a\ufffdb", "half": "\ufffd", "nan": "nan", "n": {"1": 2}}
+
+
+async def test_a_key_at_the_length_limit(pool: AsyncConnectionPool) -> None:
+    plugin = MemoryPlugin(NS, episodes=EpisodeStore(pool), files=FileStore(pool), max_step_chars=60)
+    await plugin.on_step("user", "x " * 20 + GITHUB)
+    assert "ghp_" not in await dump(pool)
 
 
 async def test_it_can_be_turned_off(pool: AsyncConnectionPool) -> None:
@@ -203,6 +292,14 @@ async def test_forget_secrets_masks_what_was_stored_before(pool: AsyncConnection
     assert not again.found and not again.secrets
 
 
+async def test_forget_secrets_does_not_print_them(pool: AsyncConnectionPool) -> None:
+    files = FileStore(pool)
+    await files.add(NS, f"keys/{GITHUB.lower()}.md", f"- {GITHUB}", reason="r")
+    await files.add(NS, f"keys/{GITHUB}.md", f"- {GITHUB}", reason="r")
+    text = report_text(await forget(files, NS, secrets=True))
+    assert GITHUB not in text and "keys/[redacted].md" in text
+
+
 def test_cli_forget_secrets(cli_env, tmp_path: Path, capsys, monkeypatch) -> None:  # noqa: F811, ANN001
     import asyncio
 
@@ -224,7 +321,7 @@ def test_cli_forget_secrets(cli_env, tmp_path: Path, capsys, monkeypatch) -> Non
     asyncio.run(log())
     assert main(["forget", "--secrets"]) == 0
     out = capsys.readouterr().out
-    assert "GitHub token: 1" in out and "1 cached model reply" in out and "--yes" in out
+    assert "GitHub token: 2" in out and "1 cached model reply" in out and "--yes" in out
     assert GITHUB not in out
     assert main(["forget", "--secrets", "--yes"]) == 0
     assert main(["forget", "--secrets"]) == 0

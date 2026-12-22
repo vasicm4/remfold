@@ -285,6 +285,8 @@ What to know before relying on it:
   is reported, not renamed.
 - `--session` leaves the facts that dreams took from the session. It lists those dreams and the
   files they changed. A dream still waiting for review that read the session is discarded.
+- `--text` and `--secrets` also change a dream waiting for review. If approving it could still
+  write the text, it is discarded, and the next dream reads its sessions again without the text.
 - A Claude Code session is logged when it ends, so forget after it ends. After `--all`, resuming
   an old session logs its whole transcript again, and so does `remfold backfill`.
 - `--text` and `--secrets` also clean this machine's cache of model replies (`REMFOLD_CACHE_DIR`).

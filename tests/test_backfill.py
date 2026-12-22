@@ -157,9 +157,16 @@ async def test_a_forgotten_session_stays_forgotten(memory: Remfold, tmp_path: Pa
 async def test_one_bad_transcript_does_not_stop_the_others(
     memory: Remfold, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    transcript(tmp_path, "bad", talk(MONDAY, "x\x00y"))
+    transcript(tmp_path, "bad", talk(MONDAY, "x"))
     transcript(tmp_path, "good", talk(MONDAY + timedelta(days=1), "fine"))
-    monkeypatch.setattr(claude_hooks, "cap_step", lambda text: text)  # leaves the NUL in
+    log = memory.episodes.log_episode
+
+    async def fail_on_bad(ns, steps, metadata, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        if metadata["claude_session_id"] == "bad":
+            raise psycopg.DataError("no")
+        return await log(ns, steps, metadata, **kwargs)
+
+    monkeypatch.setattr(memory.episodes, "log_episode", fail_on_bad)
     report = await backfill(memory, NS, tmp_path, dry_run=False)
     assert [s.id for s in report.sessions] == ["good"]
     assert [p.stem for p in report.failed] == ["bad"] and "Could not log" in report_text(report)

@@ -363,6 +363,14 @@ Known and left for later:
     - The normal path and the prompts are unchanged, so the benchmark results stand.
   - Not done: approving only some of the changes.
 
+- [x] **T37 Fix the bugs from the hunt over T33–T36:** one tester per feature, told to break it · ← T33–T36
+  - Done when every confirmed bug has a fix and a test, or a line here saying why not
+  - **Secrets:**
+    - Missed: the second secret of a query string or connection string (and `forget --secrets` then never found it), a quote inside a quoted secret, values starting with `$`, `*` or `%`, quoted `--password`, `environ["X"] =`, type annotations, `name:`/`value:` pairs, private keys behind a comment or grep prefix, metadata like `{"password": …}`, a key cut in half by the length limit.
+    - Masked by mistake: any quoted `token` or `*_KEY` (every word of a logprobs dump), paths, `reply.token`. On 4,000 files of installed packages, matches fell from 2,085 to 398.
+    - `forget` left a secret in a waiting dream when an edit named it without its setting, or joined it to text in the file. Such a dream is now discarded.
+    - Metadata with keys that are not text crashed logging.
+
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 
 ## Gaps found in the original plan

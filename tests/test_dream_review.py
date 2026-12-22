@@ -3,6 +3,8 @@ written is what was shown."""
 
 import json
 from datetime import timedelta
+from typing import Any
+from uuid import UUID
 
 import pytest
 from psycopg_pool import AsyncConnectionPool
@@ -246,12 +248,63 @@ async def test_forgetting_a_word_the_proposal_is_built_with(
     await propose(pool)
     await forget(files, NS, text=text, dry_run=False)
     found = await review(files, NS)
-    assert found is not None
-    if found.stale:
-        with pytest.raises(StaleProposal):
-            await approve(files, NS)
-        review_text(found)
-    await discard(files, NS)
+    if found is None:
+        return
+    assert found.stale is None  # or it would have been dropped
+    await approve(files, NS)
+
+
+async def propose_edit(pool: AsyncConnectionPool, before: str, old: str, new: str) -> None:
+    """A proposal to replace `old` with `new` in a file that holds `before`."""
+    await FileStore(pool).add(NS, "a.md", before, reason="seed")
+    await log_session(EpisodeStore(pool), NS, [("user", f"it is {new} now")])
+    finding = {"kind": "fact", "statement": new, "file": "a.md", "replaces": old, "evidence": "e"}
+    dreamer = Dreamer(pool, FakeChat([json.dumps({"findings": [finding]})]), review=True)
+    report = await dreamer.dream(NS, consolidate=False)
+    assert report.run.status == "proposed", report
+
+
+@pytest.mark.parametrize(
+    ("before", "old", "new", "what", "gone"),
+    [
+        # The edit joins the text to what is in the file already.
+        ("- p95 checkout", "- p95 checkout", "p99 checkout", {"text": "p99 checkout"}, "p99 c"),
+        ("- PASSWORD=TBD", "- PASSWORD=TBD", "PASSWORD=hunter2zz9", {"secrets": True}, "hunter2"),
+        ("- password: hunter22", "- password: hunter22", "nothing", {"secrets": True}, "hunter22"),
+    ],
+)
+async def test_what_a_proposal_would_write_is_forgotten_too(
+    pool: AsyncConnectionPool, before: str, old: str, new: str, what: dict[str, Any], gone: str
+) -> None:
+    files = FileStore(pool)
+    await propose_edit(pool, before, old, new)
+    preview = await forget(files, NS, **what)
+    done = await forget(files, NS, **what, dry_run=False)
+    assert preview.proposal_dropped == done.proposal_dropped
+    if await review(files, NS):
+        await approve(files, NS)
+    assert gone not in await dump(pool)
+
+
+async def test_a_text_that_only_an_approval_would_make(pool: AsyncConnectionPool) -> None:
+    files = FileStore(pool)
+    await files.add(NS, "a.md", "- Reports p95 checkout", reason="seed")
+    episode = await log_session(EpisodeStore(pool), NS, [("user", "hi")])
+    run = await DreamRunStore(pool).start(NS)
+    [file] = await files.list_files(NS)
+    op = {"op": "update", "path": "a.md", "old_text": "p95", "new_text": "p99", "reason": "r"}
+    await DreamRunStore(pool).propose(
+        run.id,
+        {"stages": [{"stage": "apply", "ops": [op]}], "base": {"a.md": [file.id, file.version]}},
+        episodes=[UUID(str(episode))],
+        rejected=[],
+    )
+    preview = await forget(files, NS, text="p99 checkout")
+    assert preview.found and "Would discard the dream" in report_text(preview)
+    assert await review(files, NS) is not None
+    await forget(files, NS, text="p99 checkout", dry_run=False)
+    assert await review(files, NS) is None
+    assert len(await EpisodeStore(pool).undreamed(NS)) == 1  # the next dream reads it again
 
 
 async def test_a_forgotten_session_takes_the_proposal_with_it(pool: AsyncConnectionPool) -> None:

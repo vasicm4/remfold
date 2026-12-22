@@ -190,13 +190,16 @@ class Remfold:
         if not dry_run and self.worker:
             self.worker.notify()  # redacted text needs new embeddings
         if text is not None or secrets:
-            redactor = SecretRedactor() if text is None else Redactor(text)
+            secret = SecretRedactor() if text is None else None
+            redactor = secret or Redactor(text or "")
             try:
                 report.cache_entries = await asyncio.to_thread(
                     self._forget_cached, redactor, dry_run
                 )
             except sqlite3.Error as exc:
                 report.cache_error = str(exc)
+            if secret:
+                report.secrets.update(secret.found)
         return report
 
     def _forget_cached(self, redactor: Rewriter, dry_run: bool) -> int:

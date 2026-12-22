@@ -84,7 +84,7 @@ def make_proposal(before: Sequence[MemoryFile], results: Sequence[ApplyResult]) 
     }
 
 
-async def _pending(batch: FileBatch) -> DreamRun:
+async def pending_run(batch: FileBatch) -> DreamRun:
     cur = batch.conn.cursor(row_factory=class_row(DreamRun))
     await cur.execute(
         f"SELECT {RUN_COLS} FROM dream_runs WHERE namespace = %s AND status = 'proposed' "
@@ -97,7 +97,7 @@ async def _pending(batch: FileBatch) -> DreamRun:
     return run
 
 
-async def _apply(batch: FileBatch, run: DreamRun) -> list[ApplyResult]:
+async def apply_proposal(batch: FileBatch, run: DreamRun) -> list[ApplyResult]:
     """Apply the proposal exactly, or raise `StaleProposal`."""
     proposal = run.proposal or {"stages": [], "base": {}}
     live = {f.path: [f.id, f.version] for f in await batch.list_files()}
@@ -131,12 +131,12 @@ async def review(files: FileStore, namespace: str) -> Review | None:
     """The dream waiting for review and what it would change, if there is one."""
     async with files.batch(namespace, dry_run=True) as batch:
         try:
-            run = await _pending(batch)
+            run = await pending_run(batch)
         except NoProposal:
             return None
         before = await batch.list_files()
         try:
-            results = await _apply(batch, run)
+            results = await apply_proposal(batch, run)
         except StaleProposal as exc:
             return Review(run, stale=str(exc))
         return Review(run, changes_between(before, await batch.list_files(), results))
@@ -146,8 +146,8 @@ async def approve(files: FileStore, namespace: str) -> DreamRun:
     """Write the waiting proposal to memory. All of it or, if a file it touches
     has changed since, nothing (`StaleProposal`)."""
     async with files.batch(namespace) as batch:
-        run = await _pending(batch)
-        await _apply(batch, run)
+        run = await pending_run(batch)
+        await apply_proposal(batch, run)
         await _mark_dreamed(batch, run.episodes_in)
         return await _finish(batch, run.id, "status = 'succeeded', proposal = NULL")
 
@@ -156,7 +156,7 @@ async def discard(files: FileStore, namespace: str, *, redream: bool = False) ->
     """Drop the waiting proposal. Its sessions count as dreamed, or the next
     dream would propose the same again, unless `redream` leaves them to it."""
     async with files.batch(namespace) as batch:
-        run = await _pending(batch)
+        run = await pending_run(batch)
         if not redream:
             await _mark_dreamed(batch, run.episodes_in)
         return await _finish(batch, run.id, "status = 'discarded'")
