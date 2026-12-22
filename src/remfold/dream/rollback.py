@@ -57,6 +57,8 @@ async def rollback_dream(
             raise DreamRunNotFound(f"no dream {run_id} in namespace {namespace!r}")
         if run[0] == "running":
             raise ValueError(f"dream {run_id} is still running")
+        if run[0] in ("proposed", "discarded"):
+            raise ValueError(f"dream {run_id} was {run[0]} for review, and changed nothing")
         if run[0] == "rolled_back":
             raise ValueError(f"dream {run_id} was already rolled back")
 

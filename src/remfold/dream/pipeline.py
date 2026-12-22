@@ -5,18 +5,23 @@ for the whole dream); a second caller gets a report with `skipped` set.
 The file changes and the marking of episodes as dreamed commit together,
 so a failed dream leaves its episodes to be dreamed again. So does a session
 the model gives no usable reply for: the others are dreamed without it.
+
+In review mode a dream writes nothing: what it would do is saved as a proposal
+(see `remfold.dream.review`), and no other dream runs until that is settled.
 """
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from typing import Any
 from uuid import UUID
 
 from psycopg import AsyncConnection
+from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from remfold.core.episodes import EpisodeStore
-from remfold.core.files import FileStore, MemoryFile
+from remfold.core.files import FileBatch, FileStore, MemoryFile
 from remfold.core.llm import ChatModel, LLMError
 from remfold.dream.apply import ApplyResult, apply_ops
 from remfold.dream.consolidate import (
@@ -27,6 +32,8 @@ from remfold.dream.consolidate import (
 )
 from remfold.dream.context import render_memory, session_batches, session_units, shown_in_full
 from remfold.dream.extract import EXTRACT_PROMPT_VERSION, Finding, extract
+from remfold.dream.ops import Operation
+from remfold.dream.review import FileChange, changes_between, make_proposal
 from remfold.dream.runs import DreamRun, DreamRunStore
 from remfold.dream.write import WRITE_RULES_VERSION, findings_to_ops
 
@@ -42,6 +49,8 @@ class DreamReport:
     findings: list[Finding] = field(default_factory=list)
     applied: ApplyResult | None = None
     consolidated: ApplyResult | None = None
+    proposal: dict[str, Any] | None = None  # review mode: what is saved, and what it would do
+    changes: list[FileChange] = field(default_factory=list)
     skipped: str | None = None  # why nothing ran: no new sessions, or another dream
 
 
@@ -89,6 +98,7 @@ class Dreamer:
         memory_chars: int = 20_000,
         max_episodes: int = 50,
         split_chars: int = SPLIT_CHARS,
+        review: bool = False,
     ) -> None:
         self.pool = pool
         self.chat = chat
@@ -99,13 +109,19 @@ class Dreamer:
         self.memory_chars = memory_chars
         self.max_episodes = max_episodes
         self.split_chars = split_chars
+        self.review = review
 
-    async def dream(self, namespace: str, *, consolidate: bool | None = None) -> DreamReport:
+    async def dream(
+        self, namespace: str, *, consolidate: bool | None = None, review: bool | None = None
+    ) -> DreamReport:
         """Dream over up to `max_episodes` closed, undreamed sessions.
 
         `consolidate`: None runs the consolidate pass when this dream changed
         memory or a file is too large; True always runs it (even with no new
         sessions); False never does.
+
+        With `review` (default: as the Dreamer was made) memory is left as it is
+        and the changes are saved as a proposal, to approve or discard.
         """
         report = DreamReport(namespace)
         async with dream_lock(self.pool, namespace) as lock_conn:
@@ -118,11 +134,14 @@ class Dreamer:
                 "error = 'interrupted' WHERE namespace = %s AND status = 'running'",
                 (namespace,),
             )
-            await self._dream(report, consolidate)
+            await self._dream(report, consolidate, self.review if review is None else review)
         return report
 
-    async def _dream(self, report: DreamReport, consolidate: bool | None) -> None:
+    async def _dream(self, report: DreamReport, consolidate: bool | None, review: bool) -> None:
         ns = report.namespace
+        if await self.runs.pending(ns):
+            report.skipped = "an earlier dream is waiting for `remfold review`"
+            return
         episodes = await self.episodes.undreamed(ns, self.max_episodes)
         if not episodes and not consolidate:
             report.skipped = "no new sessions"
@@ -132,7 +151,13 @@ class Dreamer:
         report.run = run
         try:
             if episodes:
-                await self._extract_and_apply(report, run.id)
+                await self._extract(report, run.id)
+            if review:
+                files = await self._preview(report, run.id)
+            else:
+                if episodes:
+                    await self._apply(report, run.id)
+                files = await self.files.list_files(ns)
         except Exception as exc:
             report.run = await self.runs.finish(
                 run.id, "failed", error=f"{type(exc).__name__}: {exc}"
@@ -142,12 +167,11 @@ class Dreamer:
             raise
 
         errors = [f"skipped session {ep}: {why}" for ep, why in report.unusable.items()]
-        files = await self.files.list_files(ns)
         if consolidate or (
             consolidate is None and needs_consolidation(files, report.applied, self.split_chars)
         ):
             try:
-                await self._consolidate(report, run.id, files)
+                await self._consolidate(report, run.id, files, review)
             except LLMError as exc:
                 # The new facts are in; tidying can wait for the next dream.
                 errors.append(f"consolidate pass failed: {exc}")
@@ -158,9 +182,27 @@ class Dreamer:
                     run.id, "failed", error=f"consolidate pass: {type(exc).__name__}: {exc}"
                 )
                 raise
-        report.run = await self.runs.finish(run.id, "succeeded", error="; ".join(errors) or None)
+        error = "; ".join(errors) or None
+        if not review:
+            report.run = await self.runs.finish(run.id, "succeeded", error=error)
+            return
+        rejected = [
+            o.record() for r in (report.applied, report.consolidated) if r for o in r.rejected
+        ]
+        if report.changes and report.proposal:
+            report.run = await self.runs.propose(
+                run.id, report.proposal, episodes=report.episodes, rejected=rejected, error=error
+            )
+            return
+        # Nothing to look at, so there is nothing to wait for either.
+        async with self.files.batch(ns) as batch:
+            await self._mark_dreamed(batch, report, run.id)
+            await batch.conn.execute(
+                "UPDATE dream_runs SET ops_rejected = %s WHERE id = %s", (Jsonb(rejected), run.id)
+            )
+        report.run = await self.runs.finish(run.id, "succeeded", error=error)
 
-    async def _extract_and_apply(self, report: DreamReport, run_id: UUID) -> None:
+    async def _extract(self, report: DreamReport, run_id: UUID) -> None:
         ns = report.namespace
         units = []
         for episode_id in report.episodes:
@@ -174,21 +216,56 @@ class Dreamer:
         report.unusable = extracted.failed
         report.episodes = [e for e in report.episodes if e not in extracted.failed]
 
-        async with self.files.batch(ns) as batch:
-            # Against memory as it is now, under the lock: the model calls take
-            # a while, and an agent may have changed the text a finding replaces.
-            ops = findings_to_ops(extracted.findings, await batch.list_files())
-            report.applied = await apply_ops(self.files, ns, ops, dream_run_id=run_id, batch=batch)
-            await batch.conn.execute(
-                "UPDATE episodes SET dreamed_at = now() WHERE id = ANY(%s) AND dreamed_at IS NULL",
-                (report.episodes,),
-            )
-            await batch.conn.execute(
-                "UPDATE dream_runs SET episodes_in = %s WHERE id = %s", (report.episodes, run_id)
-            )
+    async def _apply(self, report: DreamReport, run_id: UUID) -> None:
+        async with self.files.batch(report.namespace) as batch:
+            await self._apply_findings(batch, report, run_id)
+            await self._mark_dreamed(batch, report, run_id)
+
+    async def _apply_findings(self, batch: FileBatch, report: DreamReport, run_id: UUID) -> None:
+        # Against memory as it is now, under the lock: the model calls take
+        # a while, and an agent may have changed the text a finding replaces.
+        ops = findings_to_ops(report.findings, await batch.list_files())
+        report.applied = await apply_ops(
+            self.files, report.namespace, ops, dream_run_id=run_id, batch=batch
+        )
+
+    @staticmethod
+    async def _mark_dreamed(batch: FileBatch, report: DreamReport, run_id: UUID) -> None:
+        await batch.conn.execute(
+            "UPDATE episodes SET dreamed_at = now() WHERE id = ANY(%s) AND dreamed_at IS NULL",
+            (report.episodes,),
+        )
+        await batch.conn.execute(
+            "UPDATE dream_runs SET episodes_in = %s WHERE id = %s", (report.episodes, run_id)
+        )
+
+    async def _preview(
+        self,
+        report: DreamReport,
+        run_id: UUID,
+        ops: Sequence[Operation] = (),
+        seen: Sequence[MemoryFile] | None = None,
+    ) -> list[MemoryFile]:
+        """Review mode: apply the findings and the consolidate pass's `ops`,
+        note what they did, and roll it all back. Returns the files as they
+        would have been."""
+        async with self.files.batch(report.namespace, dry_run=True) as batch:
+            before = await batch.list_files()
+            await self._apply_findings(batch, report, run_id)
+            assert report.applied is not None
+            results = [report.applied]
+            if ops:
+                report.consolidated = await self._apply_consolidation(
+                    report, run_id, ops, seen, batch
+                )
+                results.append(report.consolidated)
+            after = await batch.list_files()
+        report.proposal = make_proposal(before, results)
+        report.changes = changes_between(before, after, results)
+        return after
 
     async def _consolidate(
-        self, report: DreamReport, run_id: UUID, files: list[MemoryFile]
+        self, report: DreamReport, run_id: UUID, files: list[MemoryFile], review: bool
     ) -> None:
         if not files:
             return
@@ -200,11 +277,28 @@ class Dreamer:
             split_chars=self.split_chars,
         )
         await self.runs.add_usage(run_id, proposal.usage.tokens_in, proposal.usage.tokens_out)
-        report.consolidated = await apply_ops(
+        seen = shown_in_full(files, self.memory_chars)
+        if review:
+            await self._preview(report, run_id, proposal.ops, seen)
+        else:
+            report.consolidated = await self._apply_consolidation(
+                report, run_id, proposal.ops, seen
+            )
+
+    async def _apply_consolidation(
+        self,
+        report: DreamReport,
+        run_id: UUID,
+        ops: Sequence[Operation],
+        seen: Sequence[MemoryFile] | None,
+        batch: FileBatch | None = None,
+    ) -> ApplyResult:
+        return await apply_ops(
             self.files,
             report.namespace,
-            proposal.ops,
+            ops,
             dream_run_id=run_id,
+            batch=batch,
             stage="consolidate",
-            seen=shown_in_full(files, self.memory_chars),
+            seen=seen,
         )

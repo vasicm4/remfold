@@ -313,9 +313,9 @@ async def apply_ops(
 
     unseen: frozenset[str] = frozenset()
     if seen is not None:
-        known = {(f.id, f.version) for f in seen}
+        known = {(f.path, f.content) for f in seen}
         live = await batch.list_files()
-        unseen = frozenset(f.path for f in live if (f.id, f.version) not in known)
+        unseen = frozenset(f.path for f in live if (f.path, f.content) not in known)
     applier = _Applier(batch, dream_run_id, unseen)
     outcomes: list[OpOutcome] = []
     for index, op in enumerate(ops):

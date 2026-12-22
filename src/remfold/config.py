@@ -110,6 +110,10 @@ class Settings(BaseSettings):
     """The worker closes sessions with no new step for this long (an agent that
     crashed or never ended its session), so they can be dreamed."""
 
+    dream_review: bool = False
+    """Dreams, the worker's too, only propose their changes; `remfold review`
+    shows them, to approve or discard. No other dream runs in the meantime."""
+
     dream_max_input_chars: int = Field(default=30_000, ge=2_000)
     """Most characters of session transcript sent to the dream model in one
     call; more sessions are dreamed in several calls. Keep it well inside the

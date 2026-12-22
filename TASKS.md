@@ -351,6 +351,18 @@ Known and left for later:
     - `doctor` changes nothing. It calls both models for real, past the cache (`--no-models` skips that).
   - Checked with the real `claude` CLI on a throwaway config folder.
 
+- [x] **T36 Dream review:** see what a dream would change, and approve or discard it · ← T21, T31
+  - Done when a proposal leaves memory untouched, and approving it writes what was shown and what a direct dream would have written
+  - Notes:
+    - `remfold dream --review`, `remfold review [--approve | --discard [--redream]]`, and `REMFOLD_DREAM_REVIEW` for every dream. Migration 0005 adds the statuses `proposed` and `discarded` and a `proposal` column.
+    - The preview applies the operations and rolls back (`FileStore.batch(dry_run=True)`), so it shows what the applier does, entries added back by a split or merge included. No transaction is open during a model call.
+    - A proposal holds the operations that applied and the ID and version of each file they touch. If one has changed, approval is refused, so nothing is written that was not shown.
+    - One proposal per namespace; other dreams are skipped meanwhile. Discarded sessions count as dreamed, or the next dream would propose the same again.
+    - Consolidation's check that a file it deletes whole is as the model saw it now compares path and text, not ID and version: a file made in a preview gets another ID each time.
+    - `forget` cleans the proposal too. Forgetting a session discards a proposal that read it, since approving it would write the forgotten facts. `rollback` refuses both new statuses.
+    - The normal path and the prompts are unchanged, so the benchmark results stand.
+  - Not done: approving only some of the changes.
+
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 
 ## Gaps found in the original plan

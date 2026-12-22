@@ -1,7 +1,7 @@
 """Command-line entry point:
 
-remfold init | setup | doctor | mcp | hook | backfill | dream | worker | inspect | rollback |
-forget | export
+remfold init | setup | doctor | mcp | hook | backfill | dream | review | worker | inspect |
+rollback | forget | export
 """
 
 import argparse
@@ -87,7 +87,24 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="skip the consolidate pass",
     )
+    dream.add_argument(
+        "--review",
+        action=argparse.BooleanOptionalAction,
+        help="only propose the changes, for `remfold review`; overrides REMFOLD_DREAM_REVIEW",
+    )
     dream.set_defaults(func=_cmd_dream)
+
+    review = sub.add_parser("review", help="show the dream waiting for approval, or settle it")
+    _ns_arg(review)
+    settle = review.add_mutually_exclusive_group()
+    settle.add_argument("--approve", action="store_true", help="write its changes to memory")
+    settle.add_argument("--discard", action="store_true", help="drop its changes")
+    review.add_argument(
+        "--redream",
+        action="store_true",
+        help="with --discard: let the next dream take its sessions again",
+    )
+    review.set_defaults(func=_cmd_review)
 
     worker = sub.add_parser("worker", help="dream on a schedule (and close idle sessions)")
     worker.add_argument(
@@ -212,6 +229,7 @@ def _run(command: str, coro) -> int:  # noqa: ANN001
     from remfold.core.episodes import EpisodeNotFound
     from remfold.core.files import MemoryFileError
     from remfold.core.migrate import MigrationError
+    from remfold.dream.review import NoProposal, StaleProposal
     from remfold.dream.rollback import RollbackConflict
     from remfold.dream.runs import DreamRunNotFound
     from remfold.export import ExportError
@@ -226,6 +244,8 @@ def _run(command: str, coro) -> int:  # noqa: ANN001
         DreamRunNotFound,
         EpisodeNotFound,
         RollbackConflict,
+        NoProposal,
+        StaleProposal,
         ExportError,
         MemoryFileError,
         MigrationError,
@@ -281,6 +301,7 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
 
 def _cmd_dream(args: argparse.Namespace) -> int:
     async def go() -> int:
+        from remfold.dream.review import NEXT_STEPS, changes_text
         from remfold.inspect import report_summary
 
         memory = await _connect(run_worker=True)
@@ -292,8 +313,10 @@ def _cmd_dream(args: argparse.Namespace) -> int:
                 print("No namespace has sessions waiting for a dream.")
             failed = False
             for ns in namespaces:
-                report = await memory.dream(ns, consolidate=args.consolidate)
+                report = await memory.dream(ns, consolidate=args.consolidate, review=args.review)
                 print(report_summary(report))
+                if report.run and report.run.status == "proposed":
+                    print(f"\n{changes_text(report.changes)}\n\n{NEXT_STEPS}")
                 failed |= bool(report.run and report.run.status == "failed")
             await memory.flush(max_wait=120)  # embed the new memory lines before exiting
             return 1 if failed else 0
@@ -301,6 +324,36 @@ def _cmd_dream(args: argparse.Namespace) -> int:
             await memory.close()
 
     return _run("dream", go())
+
+
+def _cmd_review(args: argparse.Namespace) -> int:
+    if args.redream and not args.discard:
+        return _fail("review", "--redream goes with --discard")
+
+    async def go() -> int:
+        from remfold.dream.review import review_text
+
+        ns = _namespace(args)
+        memory = await _connect(run_worker=args.approve)
+        try:
+            if args.approve:
+                run = await memory.approve_dream(ns)
+                print(f"Approved dream {run.id}: {len(run.ops_applied)} operation(s) applied.")
+                print(f"To undo it: remfold rollback --dream {run.id}")
+                await memory.flush(max_wait=120)
+            elif args.discard:
+                run = await memory.discard_dream(ns, redream=args.redream)
+                then = "will be dreamed again" if args.redream else "count as dreamed"
+                print(f"Discarded dream {run.id}. Its {len(run.episodes_in)} session(s) {then}.")
+            elif found := await memory.review(ns):
+                print(review_text(found))
+            else:
+                print(f"No dream is waiting for review in namespace {ns}.")
+            return 0
+        finally:
+            await memory.close()
+
+    return _run("review", go())
 
 
 def _cmd_worker(args: argparse.Namespace) -> int:

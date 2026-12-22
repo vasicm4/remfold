@@ -212,7 +212,7 @@ class _RemfoldSetup:
         dreamer = memory.dreamer()
         dreamer.max_episodes = self.dream_every
         start = time.perf_counter()
-        report = await dreamer.dream(ns)
+        report = await dreamer.dream(ns, review=False)
         self._count_dream(conversation, report, time.perf_counter() - start)
 
     async def _catch_up_dreams(self, conversation: Conversation, ns: str) -> None:

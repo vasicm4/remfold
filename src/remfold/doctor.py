@@ -158,7 +158,9 @@ async def _check_memory(one: Any, s: Settings, ns: str) -> AsyncIterator[Check]:
     overdue = started is None or datetime.now(UTC) - started > timedelta(
         hours=2 * s.dream_interval_hours
     )
-    if status == "failed":
+    if status == "proposed":
+        yield Check("warn", "Dreams", "one is waiting for your approval", "Run `remfold review`.")
+    elif status == "failed":
         yield Check(
             "warn", "Dreams", f"the last one failed: {error}", "Run `remfold dream` to try again."
         )

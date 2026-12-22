@@ -245,6 +245,21 @@ remfold rollback --dream <id>       # undo it (--redream to dream its sessions a
 remfold export --out ./memory       # the memory as plain markdown files
 ```
 
+### Review a dream before it changes memory
+
+```bash
+remfold dream --review              # dream, but only propose the changes, as a diff
+remfold review                      # show the proposal again
+remfold review --approve            # write exactly what was shown, with no model call
+remfold review --discard            # drop it (--redream to dream its sessions again)
+```
+
+`REMFOLD_DREAM_REVIEW=true` makes every dream wait like this, the worker's too. One proposal waits
+at a time, and no other dream runs in that memory until it is settled. If a file it touches changes
+in the meantime, it can't be approved any more: discard it with `--redream` and dream again. From
+Python: `memory.dream(ns, review=True)`, `memory.review(ns)`, `memory.approve_dream(ns)` and
+`memory.discard_dream(ns)`.
+
 The worker also closes sessions idle for `REMFOLD_EPISODE_IDLE_HOURS` (default 12), so a crashed agent's session still gets dreamed. From Python, call `await memory.dream("alice")`.
 
 ## Forgetting
@@ -269,7 +284,7 @@ What to know before relying on it:
   `remfold inspect` and run it again for other wordings. If a file's *path* contains the text, it
   is reported, not renamed.
 - `--session` leaves the facts that dreams took from the session. It lists those dreams and the
-  files they changed.
+  files they changed. A dream still waiting for review that read the session is discarded.
 - A Claude Code session is logged when it ends, so forget after it ends. After `--all`, resuming
   an old session logs its whole transcript again, and so does `remfold backfill`.
 - `--text` and `--secrets` also clean this machine's cache of model replies (`REMFOLD_CACHE_DIR`).

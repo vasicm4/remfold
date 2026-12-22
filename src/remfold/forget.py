@@ -18,6 +18,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from functools import partial
+from typing import Any
 from uuid import UUID
 
 from psycopg import AsyncConnection
@@ -57,6 +58,7 @@ class ForgetReport:
     paths_kept: list[str] = field(default_factory=list)  # paths that contain the text
     read_by: list[UUID] = field(default_factory=list)  # dreams that read the session
     derived: list[str] = field(default_factory=list)  # files those dreams changed
+    proposal_dropped: bool = False  # a dream in review had read the session
     secrets: Counter[str] = field(default_factory=Counter)  # what was masked, by kind
     cache_entries: int = 0
     cache_error: str | None = None  # the database is done, the cache is not
@@ -211,10 +213,16 @@ async def _forget_text(batch: FileBatch, report: ForgetReport, r: Rewriter) -> N
     report.dreams = await _rewrite(
         conn,
         report,
-        "SELECT id, ops_applied, ops_rejected, error FROM dream_runs "
+        "SELECT id, ops_applied, ops_rejected, error, proposal FROM dream_runs "
         "WHERE namespace = %s ORDER BY id",
-        "UPDATE dream_runs SET ops_applied = %s, ops_rejected = %s, error = %s WHERE id = %s",
-        lambda row: (r.json(row[0], _OPS_KEEP), r.json(row[1], _OPS_KEEP), maybe(row[2])),
+        "UPDATE dream_runs SET ops_applied = %s, ops_rejected = %s, error = %s, proposal = %s "
+        "WHERE id = %s",
+        lambda row: (
+            r.json(row[0], _OPS_KEEP),
+            r.json(row[1], _OPS_KEEP),
+            maybe(row[2]),
+            _forget_in_proposal(row[3], r),
+        ),
     )
     for file in await batch.list_files():
         content = r.text(file.content)
@@ -230,6 +238,19 @@ async def _forget_text(batch: FileBatch, report: ForgetReport, r: Rewriter) -> N
         )
     ).fetchall()
     report.paths_kept = [path for (path,) in rows if r.found_in(path)]
+
+
+def _forget_in_proposal(proposal: dict[str, Any] | None, r: Rewriter) -> dict[str, Any] | None:
+    """The operations and paths change as the files do, so what is left can
+    still be approved. The structure stays, whatever the text is."""
+    if proposal is None:
+        return None
+    return {
+        "stages": [
+            {"stage": s["stage"], "ops": r.json(s["ops"], _OPS_KEEP)} for s in proposal["stages"]
+        ],
+        "base": r.json(proposal["base"]),
+    }
 
 
 async def _replace_content(batch: FileBatch, file: MemoryFile, content: str) -> None:
@@ -264,7 +285,7 @@ async def _forget_session(batch: FileBatch, report: ForgetReport, session: UUID)
     runs = await (
         await conn.execute(
             "SELECT id FROM dream_runs WHERE namespace = %s AND %s = ANY(episodes_in) "
-            "ORDER BY started_at",
+            "AND status NOT IN ('proposed', 'discarded') ORDER BY started_at",
             (ns, session),
         )
     ).fetchall()
@@ -277,8 +298,23 @@ async def _forget_session(batch: FileBatch, report: ForgetReport, session: UUID)
         )
     ).fetchall()
     report.derived = [path for (path,) in paths]
+    row = await (
+        await conn.execute(
+            "SELECT count(*) FROM dream_runs WHERE namespace = %s AND %s = ANY(episodes_in) "
+            "AND status = 'proposed'",
+            (ns, session),
+        )
+    ).fetchone()
+    report.proposal_dropped = bool(row and row[0])
     if report.dry_run:
         return
+    # What a dream proposed from the session is not in memory yet, and approving
+    # it would write it. The dream's other sessions are left for the next one.
+    await conn.execute(
+        "UPDATE dream_runs SET status = 'discarded', proposal = NULL "
+        "WHERE namespace = %s AND %s = ANY(episodes_in) AND status IN ('proposed', 'discarded')",
+        (ns, session),
+    )
     kept = {k: v for k, v in metadata.items() if k in SESSION_KEYS} | {"forgotten": True}
     await conn.execute("DELETE FROM steps WHERE episode_id = %s", (session,))
     await conn.execute(
@@ -355,6 +391,9 @@ def report_text(report: ForgetReport, *, cache_path: str | None = None) -> str:
         lines += [f"  {run_id}" for run_id in report.read_by]
         lines.append("and the files they changed:")
         lines += [f"  {path}" for path in report.derived] or ["  (none)"]
+    if report.proposal_dropped:
+        verb = "Would discard" if report.dry_run else "Discarded"
+        lines.append(f"{verb} the dream waiting for review, which read this session.")
     if cache_path and report.found:
         lines.append(f"Not changed: cached model replies in {cache_path}")
     if report.cache_error:

@@ -30,7 +30,10 @@ async def overview(files: FileStore, episodes: EpisodeStore, runs: DreamRunStore
     if not memory:
         lines.append("  (none)")
     waiting = await episodes.undreamed(ns, limit=10_000)
-    lines += ["", f"Sessions waiting for a dream: {len(waiting)}", "", "Recent dreams:"]
+    lines += ["", f"Sessions waiting for a dream: {len(waiting)}"]
+    if await runs.pending(ns):
+        lines.append("A dream is waiting for your review: `remfold review`")
+    lines += ["", "Recent dreams:"]
     recent = await runs.recent(ns, limit=10)
     lines += [f"  {_run_line(r)}" for r in recent] or ["  (none)"]
     return "\n".join(lines)
@@ -72,6 +75,11 @@ def dream_view(run: DreamRun) -> str:
         lines.append(f"  {_op_line(op)}  -> {files}")
     if not run.ops_applied:
         lines.append("  (none)")
+    if run.proposal:
+        lines.append("Proposed, not written:")
+        for stage in run.proposal["stages"]:
+            for index, op in enumerate(stage["ops"]):
+                lines.append(f"  {_op_line({**op, 'stage': stage['stage'], 'index': index})}")
     lines.append("Rejected:")
     for op in run.ops_rejected:
         lines.append(f"  {_op_line(op)}\n      error: {op.get('error')}")
@@ -91,8 +99,9 @@ def report_summary(report: DreamReport) -> str:
         applied += len(report.consolidated.applied)
         rejected += len(report.consolidated.rejected)
     error = f"; {run.error}" if run.error else ""
+    done = "proposed" if run.status == "proposed" else "applied"
     return (
         f"{report.namespace}: dream {run.id} {run.status}: {len(report.episodes)} session(s), "
-        f"{len(report.findings)} finding(s), {applied} operation(s) applied, "
+        f"{len(report.findings)} finding(s), {applied} operation(s) {done}, "
         f"{rejected} rejected, {run.tokens_in + run.tokens_out} tokens{error}"
     )

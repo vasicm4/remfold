@@ -29,6 +29,8 @@ from remfold.core.migrate import migrate
 from remfold.core.redact import Rewriter, SecretRedactor
 from remfold.core.search import Searcher
 from remfold.dream.pipeline import Dreamer, DreamReport
+from remfold.dream.review import Review, approve, discard, review
+from remfold.dream.runs import DreamRun
 from remfold.forget import ForgetReport, Redactor, forget
 from remfold.plugins import DEFAULT_INLINE_CHARS, MemoryPlugin, build_memory_prompt
 from remfold.tools import MemoryTools
@@ -128,13 +130,36 @@ class Remfold:
             episodes=self.episodes,
             max_input_chars=s.dream_max_input_chars,
             memory_chars=s.dream_memory_chars,
+            review=s.dream_review,
         )
 
     async def dream(
-        self, namespace: str, *, consolidate: bool | None = None, chat: ChatModel | None = None
+        self,
+        namespace: str,
+        *,
+        consolidate: bool | None = None,
+        review: bool | None = None,
+        chat: ChatModel | None = None,
     ) -> DreamReport:
-        """Dream now: fold the sessions not yet dreamed into `namespace`'s memory."""
-        return await self.dreamer(chat).dream(namespace, consolidate=consolidate)
+        """Dream now: fold the sessions not yet dreamed into `namespace`'s memory.
+
+        With `review` (default: the `dream_review` setting) the changes are only
+        proposed. See `review`, `approve_dream` and `discard_dream`.
+        """
+        return await self.dreamer(chat).dream(namespace, consolidate=consolidate, review=review)
+
+    async def review(self, namespace: str) -> Review | None:
+        """The dream waiting for review in `namespace`, with what it would change."""
+        return await review(self.files, namespace)
+
+    async def approve_dream(self, namespace: str) -> DreamRun:
+        """Write the waiting dream's changes. Raises `NoProposal`, or
+        `StaleProposal` if memory has changed under it."""
+        return await approve(self.files, namespace)
+
+    async def discard_dream(self, namespace: str, *, redream: bool = False) -> DreamRun:
+        """Drop the waiting dream. Its sessions count as dreamed, unless `redream`."""
+        return await discard(self.files, namespace, redream=redream)
 
     async def forget(
         self,
