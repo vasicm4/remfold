@@ -12,11 +12,13 @@ instead rolls back the whole call and raises `OpRejected`, so nothing at all
 is written.
 
 A split or merge never loses a fact: a source entry the proposed text drops
-is added back verbatim, and the reason says how many.
+is added back verbatim, and the reason says how many. Nor can a file be
+deleted whole on the strength of an outdated or partial view of it (`seen`).
 """
 
 import json
 import re
+import textwrap
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -24,14 +26,16 @@ from uuid import UUID
 
 from pydantic import TypeAdapter
 
-from remfold.core.chunking import chunk_markdown
+from remfold.core.chunking import chunk_markdown, is_list_item
 from remfold.core.files import (
     ChangedBy,
     FileBatch,
     FileExists,
     FileStore,
+    MemoryFile,
     MemoryFileError,
     Op,
+    VersionConflict,
     normalize_path,
 )
 from remfold.dream.ops import AddOp, DeleteOp, MergeOp, Operation, SplitOp, UpdateOp
@@ -89,7 +93,12 @@ def parse_ops(raw: Sequence[dict[str, Any]]) -> list[Operation]:
     return [_OPERATION.validate_python(item) for item in raw]
 
 
-_WORD = re.compile(r"[a-z0-9]+")
+_WORD = re.compile(r"[^\W_]+")  # letters and digits of any script
+_NUMBER = re.compile(r"\d+")
+_MARKER = re.compile(r"^([-*+]|\d{1,9}[.)])\s+")
+# Thai, Lao, Burmese, Khmer, Chinese, Japanese, Korean: a run of letters is a
+# phrase, not a word, so it has no stem.
+_UNSPACED = re.compile("[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u2e80-\U0003ffff]")
 KEPT_WORDS = 0.7
 _STOPWORDS = frozenset(
     [
@@ -133,28 +142,44 @@ _STOPWORDS = frozenset(
 )
 
 
-def _entries(content: str) -> list[str]:
-    """A file's entries (chunks other than headings), whitespace-normalized."""
-    return [" ".join(c.text.split()) for c in chunk_markdown(content) if not _HEADING.match(c.text)]
+def _entries(content: str) -> dict[str, str]:
+    """A file's entries (chunks other than headings): whitespace-normalized ->
+    as written, less any indentation. An entry stated twice is there once."""
+    chunks = chunk_markdown(content, max_chars=len(content) + 2)  # long ones stay whole
+    entries: dict[str, str] = {}
+    for c in chunks:
+        if not _HEADING.match(c.text):
+            entries.setdefault(" ".join(c.text.split()), textwrap.dedent(c.text))
+    return entries
 
 
 def _words(text: str) -> set[str]:
     """Content words, crudely stemmed (first five letters: 'ingestion' ~ 'ingest')."""
-    return {
-        w[:5]
-        for w in _WORD.findall(text.lower().replace("'s", ""))
-        if w not in _STOPWORDS and (len(w) > 2 or w.isdigit())
-    }
+    words = set()
+    for w in _WORD.findall(text.lower().replace("'s", "")):
+        if _UNSPACED.search(w):
+            words.add(w)
+        elif w not in _STOPWORDS and (len(w) > 2 or w.isdigit()):
+            words.add(w[:5])
+    return words
+
+
+def _numbers(text: str) -> set[str]:
+    return {n.lstrip("0") for n in _NUMBER.findall(text)}  # '02' is '2'
 
 
 def _is_kept(entry: str, parts: Sequence[str]) -> bool:
-    """Whether the parts keep `entry`: verbatim in one part, or with at least 70%
-    of its content words across the parts. A split may reword an entry
-    ('Atlas' -> 'Atlas Ingest') or spread it over two parts."""
+    """Whether the parts keep `entry`: verbatim in one part, or with all its
+    numbers and at least 70% of its content words across the parts. A split may
+    reword an entry ('Atlas' -> 'Atlas Ingest') or spread it over two parts, but
+    a changed date or amount is a lost fact."""
     if any(entry in " ".join(part.split()) for part in parts):
         return True
+    entry, text = _MARKER.sub("", entry), " ".join(parts)
+    if not _numbers(entry) <= _numbers(text):
+        return False
     words = _words(entry)
-    return bool(words) and len(words & _words(" ".join(parts))) >= KEPT_WORDS * len(words)
+    return bool(words) and len(words & _words(text)) >= KEPT_WORDS * len(words)
 
 
 def _keep_lost_entries(
@@ -164,13 +189,14 @@ def _keep_lost_entries(
     overlaps most, so a split or merge never loses a fact. Returns the parts
     and how many entries were added back."""
     contents = [content for _, content in parts]
-    # dict.fromkeys: an entry repeated in the source (two merged files that
-    # both state it) comes back once.
-    lost = list(dict.fromkeys(e for e in _entries(source) if not _is_kept(e, contents)))
-    for entry in lost:
-        words = _words(entry)
+    lost = [text for entry, text in _entries(source).items() if not _is_kept(entry, contents)]
+    for text in lost:
+        words = _words(text)
         best = max(range(len(parts)), key=lambda i: len(words & _words(contents[i])))
-        contents[best] = contents[best].rstrip("\n") + "\n" + entry
+        # A paragraph or code block needs a blank line, or it would join the
+        # entry above it.
+        sep = "\n" if is_list_item(text) else "\n\n"
+        contents[best] = contents[best].rstrip("\n") + sep + text
     return [(path, c) for (path, _), c in zip(parts, contents, strict=True)], len(lost)
 
 
@@ -181,8 +207,11 @@ def _with_kept(reason: str, restored: int) -> str:
 
 
 class _Applier:
-    def __init__(self, batch: FileBatch, dream_run_id: UUID) -> None:
+    def __init__(
+        self, batch: FileBatch, dream_run_id: UUID, unseen: frozenset[str] = frozenset()
+    ) -> None:
         self.batch = batch
+        self.unseen = unseen  # paths that may not be deleted whole
         self.kw: dict[str, Any] = {"changed_by": ChangedBy.DREAM, "dream_run_id": dream_run_id}
 
     async def run(self, op: Operation) -> list[tuple[str, int]]:
@@ -194,6 +223,10 @@ class _Applier:
             f = await b.update(op.path, op.old_text, op.new_text, reason=op.reason, **kw)
             return [(f.path, f.version)]
         if isinstance(op, DeleteOp):
+            if op.text is None and normalize_path(op.path) in self.unseen:
+                raise VersionConflict(
+                    f"{op.path!r} was not shown in full, or changed since; not deleting it whole"
+                )
             f = await b.delete(op.path, op.text, reason=op.reason, **kw)
             return [(f.path, f.version)]
         if isinstance(op, SplitOp):
@@ -255,9 +288,13 @@ async def apply_ops(
     strict: bool = False,
     batch: FileBatch | None = None,
     stage: str = "apply",
+    seen: Sequence[MemoryFile] | None = None,
 ) -> ApplyResult:
     """Apply `ops` for a dream run. Pass `batch` to share the caller's transaction.
-    `stage` labels the operations in the run's log ('apply', 'consolidate')."""
+    `stage` labels the operations in the run's log ('apply', 'consolidate').
+
+    `seen` is the files whose text the model was shown. When given, only those
+    may be deleted whole, and only if they have not changed since."""
     if batch is None:
         async with files.batch(namespace) as own:
             return await apply_ops(
@@ -268,12 +305,18 @@ async def apply_ops(
                 strict=strict,
                 batch=own,
                 stage=stage,
+                seen=seen,
             )
     if batch.namespace != namespace:
         raise ValueError("the batch belongs to another namespace")
     await _check_run(batch, namespace, dream_run_id)
 
-    applier = _Applier(batch, dream_run_id)
+    unseen: frozenset[str] = frozenset()
+    if seen is not None:
+        known = {(f.id, f.version) for f in seen}
+        live = await batch.list_files()
+        unseen = frozenset(f.path for f in live if (f.id, f.version) not in known)
+    applier = _Applier(batch, dream_run_id, unseen)
     outcomes: list[OpOutcome] = []
     for index, op in enumerate(ops):
         try:
