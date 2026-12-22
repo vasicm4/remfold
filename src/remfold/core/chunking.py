@@ -7,7 +7,8 @@ return the line that matched rather than the whole file. The rules:
 - each list item is a chunk, with any indented lines under it;
 - other consecutive lines form a paragraph chunk;
 - blank lines end a chunk, and a chunk with no word in it (a '---' rule) is dropped;
-- a fenced code block stays together, whatever it contains;
+- a fenced code block stays together, whatever it contains, up to a closing
+  fence of the same character that is at least as long as the opening one;
 - a chunk longer than `max_chars` is cut at line boundaries (a single longer
   line stays whole; the embedding worker truncates it).
 """
@@ -17,7 +18,9 @@ from dataclasses import dataclass
 
 _HEADING = re.compile(r"^#{1,6}(\s|$)")
 _LIST_ITEM = re.compile(r"^\s{0,3}([-*+]|\d{1,9}[.)])\s")
-_FENCE = re.compile(r"^\s{0,3}(```|~~~)")
+# As in CommonMark, text after a backtick fence has no backticks: a line such
+# as "```uv sync```" is inline code, not a fence that never closes.
+_FENCE = re.compile(r"^\s{0,3}(`{3,}(?=[^`]*$)|~{3,})")
 _WORD = re.compile(r"\w")
 
 DEFAULT_MAX_CHARS = 1500
@@ -28,6 +31,15 @@ class Chunk:
     line_start: int  # 1-based, inclusive
     line_end: int  # inclusive
     text: str
+
+
+def is_list_item(text: str) -> bool:
+    return _LIST_ITEM.match(text) is not None
+
+
+def _closes(line: str, fence: str) -> bool:
+    line = line.strip()
+    return len(line) >= len(fence) and not line.strip(fence[0])
 
 
 def chunk_markdown(content: str, *, max_chars: int = DEFAULT_MAX_CHARS) -> list[Chunk]:
@@ -46,7 +58,7 @@ def chunk_markdown(content: str, *, max_chars: int = DEFAULT_MAX_CHARS) -> list[
     for number, line in enumerate(lines, start=1):
         if in_fence is not None:
             current.append(line)
-            if line.strip().startswith(in_fence):
+            if _closes(line, in_fence):
                 in_fence = None
                 flush()
             continue

@@ -51,3 +51,15 @@ def test_single_overlong_line_stays_whole() -> None:
 def test_unclosed_fence_runs_to_the_end() -> None:
     chunks = chunk_markdown("intro\n\n```\n# not a heading\n- not an item")
     assert chunks[-1] == Chunk(3, 5, "```\n# not a heading\n- not an item")
+
+
+def test_inline_code_on_its_own_line_is_not_a_fence() -> None:
+    chunks = chunk_markdown("# Setup\n\n```uv sync```\n\n- one\n- two\n")
+    assert [c.text for c in chunks] == ["# Setup", "```uv sync```", "- one", "- two"]
+
+
+def test_a_fence_closes_only_at_a_matching_fence() -> None:
+    block = "````md\n```sh\nx\n```\n- inside\n````"
+    assert [c.text for c in chunk_markdown(f"{block}\n- after\n")] == [block, "- after"]
+    block = "~~~\n~~~ not a closing line\n- inside\n~~~~"
+    assert [c.text for c in chunk_markdown(f"{block}\n- after\n")] == [block, "- after"]
