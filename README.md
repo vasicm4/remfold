@@ -251,6 +251,13 @@ What to know before relying on it:
 - Database backups, exported files, Claude Code's own transcripts and your model provider's logs
   are out of reach. Postgres reuses the old rows' disk space after its next vacuum.
 
+## Updates
+
+After a command you run in a terminal, Remfold tells you if a newer version is on PyPI. It asks
+PyPI at most once a day, in the background, and sends nothing about you or your memory. The MCP
+server, the hooks and anything without a terminal never ask. To turn it off, set
+`REMFOLD_UPDATE_CHECK=false`; it is also off when the cache is (`REMFOLD_CACHE_DIR=`).
+
 ## Benchmarks
 
 ```bash

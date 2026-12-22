@@ -17,6 +17,9 @@ import psycopg
 import pytest
 from psycopg import sql
 
+# `pytest -s` gives the CLI a real terminal: don't ask PyPI from tests.
+os.environ["REMFOLD_UPDATE_CHECK"] = "false"
+
 PG_IMAGE = "pgvector/pgvector:pg16"
 
 
