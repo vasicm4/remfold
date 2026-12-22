@@ -318,6 +318,17 @@ Known and left for later:
     - Off with `REMFOLD_UPDATE_CHECK=false`, and when the cache is off, as there is nowhere to remember the date.
   - Known limits: versions up to 0.1.3 don't have the check, and someone who only uses the MCP server never sees the notice.
 
+- [x] **T33 Redact secrets:** mask API keys, tokens and passwords before a session step is stored · ← T31
+  - Done when a secret printed by a tool is in no table, and those logged earlier can be masked
+  - Why: steps are logged as they are, so a `cat .env` was searchable and went to the dream model. The only guard was a line in the extract prompt.
+  - Notes:
+    - `core/redact.py`, applied inside `EpisodeStore`, so the plugin, the hook and any other caller get it. On by default (`REMFOLD_REDACT_SECRETS`).
+    - Two kinds of match: key formats, and values assigned to a telling name. For an assignment without quotes the value must have letters and digits, unless it looks like a `.env` line; that keeps `password: string` and `token = get_token()` as they are.
+    - Tool calls are logged as JSON, so escaped quotes and line breaks count as such.
+    - `remfold forget --secrets` runs the same patterns over what is already stored. It lists kinds and names, never values.
+    - Checked on about 6,000 steps of real Claude Code sessions: the matches were passwords, keys and database URLs, with a few harmless ones (`TMP_KEY`). In LoCoMo only image links match, which the benchmark doesn't read, so its results are not affected. LongMemEval has a few sample database URLs.
+  - Known limits: a secret with no telling shape or name is missed, and `add_memory` is not masked.
+
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 
 ## Gaps found in the original plan

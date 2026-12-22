@@ -17,6 +17,8 @@ from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
+from remfold.core.redact import SecretRedactor
+
 
 class Role(StrEnum):
     SYSTEM = "system"
@@ -108,13 +110,25 @@ class EpisodeStore:
 
     `on_append` is called after each step is stored; pass `EmbeddingWorker.notify`
     so the worker wakes at once rather than at its next poll.
+
+    Secrets in what is stored are masked first (see `remfold.core.redact`),
+    unless `redact_secrets` is off. It happens here so that no caller can miss it.
     """
 
     def __init__(
-        self, pool: AsyncConnectionPool, *, on_append: Callable[[], None] | None = None
+        self,
+        pool: AsyncConnectionPool,
+        *,
+        on_append: Callable[[], None] | None = None,
+        redact_secrets: bool = True,
     ) -> None:
         self.pool = pool
         self.on_append = on_append
+        self.redact_secrets = redact_secrets
+
+    def _clean(self, value: Any) -> Any:
+        """`value` (a text, or a JSON object of them) as it may be stored."""
+        return SecretRedactor().json(value) if self.redact_secrets else value
 
     async def open_episode(
         self,
@@ -131,7 +145,7 @@ class EpisodeStore:
             await cur.execute(
                 f"INSERT INTO episodes (namespace, metadata, started_at) "
                 f"VALUES (%s, %s, coalesce(%s, now())) RETURNING {_EPISODE_COLS}",
-                (namespace, Jsonb(metadata or {}), started_at),
+                (namespace, Jsonb(self._clean(metadata or {})), started_at),
             )
             episode = await cur.fetchone()
         assert episode is not None
@@ -146,6 +160,7 @@ class EpisodeStore:
     ) -> Step:
         """Store one step at the next `seq`. Safe to call concurrently on one episode."""
         role = Role(role)
+        content, metadata = self._clean(content), self._clean(metadata or {})
         async with self.pool.connection() as conn, conn.transaction():
             # Locking the episode row serialises appends, so seq has no gaps or clashes.
             row = await (
@@ -172,7 +187,7 @@ class EpisodeStore:
                     "ns": namespace,
                     "role": role.value,
                     "content": content,
-                    "meta": Jsonb(metadata or {}),
+                    "meta": Jsonb(metadata),
                 },
             )
             step = await cur.fetchone()
@@ -194,13 +209,16 @@ class EpisodeStore:
         caller that fails part-way (a hook that is killed) leaves no half
         session behind and can simply log it again."""
         _check_namespace(namespace)
-        rows = [(Role(role), content, meta) for role, content, meta in steps]
+        rows = [
+            (Role(role), self._clean(content), self._clean(meta or {}))
+            for role, content, meta in steps
+        ]
         async with self.pool.connection() as conn, conn.transaction():
             cur = conn.cursor(row_factory=class_row(Episode))
             await cur.execute(
                 f"INSERT INTO episodes (namespace, metadata, ended_at, summary) "
                 f"VALUES (%s, %s, now(), %s) RETURNING {_EPISODE_COLS}",
-                (namespace, Jsonb(metadata or {}), summary),
+                (namespace, Jsonb(self._clean(metadata or {})), self._clean(summary)),
             )
             episode = await cur.fetchone()
             assert episode is not None
@@ -209,7 +227,7 @@ class EpisodeStore:
                     "INSERT INTO steps (episode_id, namespace, seq, role, content, metadata) "
                     "VALUES (%s, %s, %s, %s, %s, %s)",
                     [
-                        (episode.id, namespace, seq, role.value, content, Jsonb(meta or {}))
+                        (episode.id, namespace, seq, role.value, content, Jsonb(meta))
                         for seq, (role, content, meta) in enumerate(rows)
                     ],
                 )
@@ -227,7 +245,7 @@ class EpisodeStore:
                 WHERE id = %s AND ended_at IS NULL
                 RETURNING {_EPISODE_COLS}
                 """,
-                (summary, episode_id),
+                (self._clean(summary), episode_id),
             )
             episode = await cur.fetchone()
         return episode or await self.get_episode(episode_id)

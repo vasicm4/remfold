@@ -230,6 +230,7 @@ still returns, and in the file history, which a rollback restores. To erase some
 ```bash
 remfold forget --text "12 Elm Street"   # replaced by [forgotten] wherever it is stored
 remfold forget --session <id>           # one session's steps and summary
+remfold forget --secrets                # mask API keys and passwords logged so far (see below)
 remfold forget --all                    # everything in the namespace
 ```
 
@@ -246,10 +247,25 @@ What to know before relying on it:
   files they changed.
 - A Claude Code session is logged when it ends, so forget after it ends. After `--all`, resuming
   an old session logs its whole transcript again.
-- `--text` also cleans this machine's cache of model replies (`REMFOLD_CACHE_DIR`). `--session`
-  and `--all` can't tell whose a cached reply is, so they leave it and print where it is.
+- `--text` and `--secrets` also clean this machine's cache of model replies (`REMFOLD_CACHE_DIR`).
+  `--session` and `--all` can't tell whose a cached reply is, so they leave it and print where it is.
 - Database backups, exported files, Claude Code's own transcripts and your model provider's logs
   are out of reach. Postgres reuses the old rows' disk space after its next vacuum.
+
+## Secrets
+
+Everything an agent does is logged, so a tool that prints a `.env` file would put its keys in the
+database, in search results and in the dream model's prompt. Remfold masks secrets before a step is
+stored: `MISTRAL_API_KEY=[redacted]`. It recognises common key formats (OpenAI, Anthropic, GitHub,
+AWS and others), private keys, passwords in URLs, and values given to names such as `DB_PASSWORD`
+or `"api_key"`.
+
+- It goes by shape, so it is a safety net, not a guarantee. A password in a plain sentence, or in
+  an unusual format, is stored as it is; erase it with `remfold forget --text`.
+- Sessions logged by 0.1.4 or earlier were not masked. `remfold forget --secrets` shows what kinds of
+  secret they hold, and with `--yes` masks them.
+- What an agent saves on purpose with `add_memory` is not masked.
+- To turn it off, set `REMFOLD_REDACT_SECRETS=false`.
 
 ## Updates
 

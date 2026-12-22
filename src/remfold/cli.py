@@ -84,6 +84,9 @@ def build_parser() -> argparse.ArgumentParser:
     what = forget.add_mutually_exclusive_group(required=True)
     what.add_argument("--text", help="replace this text with [forgotten] everywhere")
     what.add_argument("--session", metavar="ID", help="erase one session's steps")
+    what.add_argument(
+        "--secrets", action="store_true", help="mask the API keys and passwords logged so far"
+    )
     what.add_argument("--all", action="store_true", help="erase the whole namespace")
     forget.add_argument(
         "--yes", action="store_true", help="erase; without it, only show what would go"
@@ -339,11 +342,12 @@ def _cmd_forget(args: argparse.Namespace) -> int:
                 _namespace(args),
                 text=args.text,
                 session=session,
+                secrets=args.secrets,
                 everything=args.all,
                 dry_run=not args.yes,
             )
             cache = memory.settings.cache_dir
-            left_alone = args.text is None and cache and (cache / CACHE_FILE).exists()
+            left_alone = (args.session or args.all) and cache and (cache / CACHE_FILE).exists()
             print(report_text(report, cache_path=str(cache / CACHE_FILE) if left_alone else None))
             if args.yes:
                 await memory.flush(max_wait=120)  # embed the redacted text
