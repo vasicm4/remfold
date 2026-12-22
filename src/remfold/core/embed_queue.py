@@ -7,8 +7,9 @@ wait in the table meanwhile, and nothing is lost.
 
 A row the model rejects every time must not hold up the rest. When a batch
 fails, its rows are retried one by one: if some succeed, the ones that failed
-are set aside and retried later (`retry_failed_after`); if all fail, the model
-is probably down and the whole worker backs off.
+are set aside and retried later (`retry_failed_after`). If all fail, the other
+tables are still tried: if rows there embed, the model is up and the failed
+rows are set aside too; if not, it is probably down and the worker backs off.
 """
 
 import asyncio
@@ -39,6 +40,14 @@ CHUNKS = Target("memory_chunks", "text")
 # Rows with at least one non-whitespace character. Postgres' btrim() only
 # strips spaces, so it would let tabs and newlines through.
 _HAS_TEXT = "{col} ~ '\\S'"
+
+
+class NoneEmbedded(LLMError):
+    """Every row of a batch failed: the model is down, or the rows are bad."""
+
+    def __init__(self, row_ids: list[int], cause: LLMError) -> None:
+        super().__init__(str(cause))
+        self.row_ids = row_ids
 
 
 class EmbeddingWorker:
@@ -86,13 +95,14 @@ class EmbeddingWorker:
     async def _embed_rows(
         self, target: Target, rows: list[tuple[int, str]]
     ) -> list[tuple[int, list[float]]]:
-        """Embed rows, isolating any that fail on their own. Raises if all fail."""
+        """Embed rows, isolating any that fail on their own. Raises
+        `NoneEmbedded` if all fail."""
         try:
             vectors = await self.embedder.embed([t for _, t in rows], kind="document")
             return [(row_id, v) for (row_id, _), v in zip(rows, vectors, strict=True)]
-        except LLMError:
+        except LLMError as exc:
             if len(rows) == 1:
-                raise
+                raise NoneEmbedded([rows[0][0]], exc) from exc
         done: list[tuple[int, list[float]]] = []
         failed: list[tuple[int, LLMError]] = []
         for row_id, text in rows:
@@ -102,7 +112,7 @@ class EmbeddingWorker:
             except LLMError as exc:
                 failed.append((row_id, exc))
         if not done:
-            raise failed[0][1]  # every row failed: treat it as an outage
+            raise NoneEmbedded([row_id for row_id, _ in failed], failed[0][1])
         retry_at = time.monotonic() + self.retry_failed_after
         for row_id, exc in failed:
             self._set_row_aside(target, row_id, retry_at, str(exc))
@@ -140,15 +150,34 @@ class EmbeddingWorker:
         return (await self._run_batch(target))[1]
 
     async def drain(self) -> int:
-        """Embed everything pending, then return the number of rows embedded."""
+        """Embed everything pending, then return the number of rows embedded.
+
+        A batch that fails whole does not stop the other tables. Its rows are
+        set aside if anything else could be embedded; if nothing could, the
+        model is taken to be down and the error is raised.
+        """
         total = 0
-        for target in self.targets:
-            while True:
-                claimed, embedded = await self._run_batch(target)
-                total += embedded
-                if not claimed:
-                    break
-        return total
+        while True:
+            progress = 0
+            stuck: list[tuple[Target, NoneEmbedded]] = []
+            for target in self.targets:
+                try:
+                    while True:
+                        claimed, embedded = await self._run_batch(target)
+                        progress += embedded
+                        if not claimed:
+                            break
+                except NoneEmbedded as exc:
+                    stuck.append((target, exc))
+            total += progress
+            if not stuck:
+                return total
+            if not progress:
+                raise stuck[0][1]
+            retry_at = time.monotonic() + self.retry_failed_after
+            for target, exc in stuck:
+                for row_id in exc.row_ids:
+                    self._set_row_aside(target, row_id, retry_at, str(exc))
 
     async def pending(self) -> int:
         """Rows still waiting for an embedding, across all targets."""

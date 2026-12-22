@@ -564,6 +564,31 @@ async def test_structured_tool_results_keep_their_letters(pool: AsyncConnectionP
     assert step.content == '{"city": "Niš"}'
 
 
+async def test_a_lone_unembeddable_step_does_not_block_memory_files(
+    pool: AsyncConnectionPool,
+) -> None:
+    episodes, files = EpisodeStore(pool), FileStore(pool)
+    ep = await episodes.open_episode("u1")
+    await episodes.append_step(ep.id, Role.USER, "POISON")
+    await files.add("u1", "a.md", "- a fact", reason="seed")
+    worker = EmbeddingWorker(pool, PoisonEmbedder(DIM), min_backoff=0.01)
+    assert await worker.drain() == 1
+    assert [c.embedded for c in await files.chunks("u1", "a.md")] == [True]
+    assert await worker.drain() == 0  # the poison row is set aside, not an outage
+
+
+async def test_an_embedding_outage_is_still_raised(pool: AsyncConnectionPool) -> None:
+    episodes, files = EpisodeStore(pool), FileStore(pool)
+    ep = await episodes.open_episode("u1")
+    await episodes.append_step(ep.id, Role.USER, "POISON one")
+    await files.add("u1", "a.md", "- POISON two", reason="seed")
+    worker = EmbeddingWorker(pool, PoisonEmbedder(DIM))
+    with pytest.raises(LLMError):
+        await worker.drain()
+    worker.embedder = FakeEmbedder(DIM)
+    assert await worker.drain() == 2  # nothing was set aside: both are embedded at once
+
+
 def test_hook_with_invalid_settings_does_not_fail_the_session(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
