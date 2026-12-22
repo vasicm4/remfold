@@ -306,6 +306,7 @@ Known and left for later:
     - The text is also matched in its JSON-escaped form, two levels deep, since tool calls are logged as JSON.
     - A forgotten session keeps its row with `transcript_lines` and `claude_session_id`. Without them, resuming that Claude Code session would log all of it again. For the same reason `--text` never changes those values.
     - The cache of model replies has no namespace, so only `--text` cleans it.
+  - Ships in 0.1.3. It merged after 0.1.2 was published, so 0.1.2 does not have it.
   - Not done, needs a decision: `delete_memory`'s description could tell the agent that past sessions keep the text and to point the user to `remfold forget`. It would change the benchmark agent's prompt and its cached runs.
 
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
