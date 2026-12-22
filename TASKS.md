@@ -339,6 +339,18 @@ Known and left for later:
     - Left out: transcripts changed in the last hour (the session may be running, and its hook will log it) and subagents' transcripts, as in the hook.
   - Known limit: a session that spans several days is still dreamed under its first date.
 
+- [x] **T35 `remfold setup claude-code` and `remfold doctor`:** connect Claude Code in one command, and check that it works · ← T14
+  - Done when a fresh Claude Code gets the server and working hooks from one command, and `doctor` names what is broken and the fix
+  - Why: the hooks had to be merged by hand and needed `remfold` on the PATH, which the README's `uvx` command doesn't give. They also read `.env` from the project Claude Code is in, so a database URL or namespace set for Remfold was silently ignored.
+  - Notes:
+    - New settings file `~/.config/remfold/.env`, read by every command, below `.env` and the environment. Setup writes the non-default settings there (mode 0600) and never changes a value that is there. It names API keys but doesn't copy them.
+    - The server and hooks run the installed `remfold` by its full path, or `uvx remfold` when uvx runs it. Not `uv --directory <clone> run`, as first planned: it is slower on every hook and needs `uv` on the PATH.
+    - Scopes are `user` and `local`. Not `project`: that settings file is committed, and the command is a path on one machine.
+    - An existing server's namespace and environment are kept, and the hooks get the same namespace.
+    - Everything is read and checked before the first change; a settings file that is not valid JSON is refused.
+    - `doctor` changes nothing. It calls both models for real, past the cache (`--no-models` skips that).
+  - Checked with the real `claude` CLI on a throwaway config folder.
+
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 
 ## Gaps found in the original plan

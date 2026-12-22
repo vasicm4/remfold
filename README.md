@@ -173,13 +173,28 @@ the Claude Code CLI.
 
 ## Use it from Claude Code (MCP)
 
-Start Postgres (`docker compose up -d --wait`), then add the server. It
-creates its tables on first start, and serves one namespace (whose memory),
-from `REMFOLD_NAMESPACE` or `--namespace`:
+Start Postgres (`docker compose up -d --wait`), then connect Claude Code:
+
+```bash
+remfold setup claude-code               # --dry-run first shows what it would change
+remfold doctor                          # checks the database, the models, the server and the hooks
+```
+
+Without an install, `uvx remfold setup claude-code` works too. Setup creates the tables, adds the
+MCP server, and adds two hooks to `~/.claude/settings.json`, keeping everything else in it and a
+backup. It can be run again, for example after moving the clone. `--namespace` picks whose memory
+to use, `--scope local` connects only the current folder, and `--remove` disconnects again.
+
+Claude Code starts the hooks from whatever project you are in, where Remfold's own `.env` is not
+found. So setup also saves the settings that are not defaults (never API keys) in
+`~/.config/remfold/.env`. Every command reads that file; a `.env` in the current folder and
+environment variables win over it.
+
+To do it by hand, add the server and the hooks in
+[`examples/claude_code/settings.json`](examples/claude_code/settings.json):
 
 ```bash
 claude mcp add remfold -e REMFOLD_NAMESPACE=$USER -- uvx remfold mcp
-# from a checkout: claude mcp add remfold -- uv --directory /path/to/remfold run remfold mcp
 ```
 
 That gives the agent five tools: `search_memory`, `fetch_memory`,
@@ -187,10 +202,7 @@ That gives the agent five tools: `search_memory`, `fetch_memory`,
 `memory://index` resource and a `memory` prompt. `remfold mcp --transport http`
 serves the same over streamable HTTP on `127.0.0.1:8765/mcp`.
 
-An MCP server only answers tool calls. To load `memory.md` into every
-session and log sessions for search and dreaming, also add the hooks in
-[`examples/claude_code/settings.json`](examples/claude_code/settings.json) to
-`~/.claude/settings.json` or `.claude/settings.json`:
+An MCP server only answers tool calls. The hooks do the rest:
 
 - `remfold hook session-start` adds the usage instructions and the
   `memory.md` index to the session's context.

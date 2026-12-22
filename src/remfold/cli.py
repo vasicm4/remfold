@@ -1,6 +1,7 @@
 """Command-line entry point:
 
-remfold init | mcp | hook | backfill | dream | worker | inspect | rollback | forget | export
+remfold init | setup | doctor | mcp | hook | backfill | dream | worker | inspect | rollback |
+forget | export
 """
 
 import argparse
@@ -21,6 +22,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--embedding-dim", type=int, help="overrides REMFOLD_EMBEDDING_DIM (first run only)"
     )
     init.set_defaults(func=_cmd_init)
+
+    setup = sub.add_parser("setup", help="connect Remfold to Claude Code: MCP server and hooks")
+    setup.add_argument("client", choices=("claude-code",))
+    setup.add_argument(
+        "--scope",
+        choices=("user", "local"),
+        default="user",
+        help="all your projects (the default), or only the current folder",
+    )
+    setup.add_argument("--namespace", help="whose memory; the default is the one in the settings")
+    setup.add_argument("--dry-run", action="store_true", help="only show what would change")
+    setup.add_argument("--remove", action="store_true", help="disconnect; the memory is kept")
+    setup.set_defaults(func=_cmd_setup)
+
+    doctor = sub.add_parser("doctor", help="check the database, the models and Claude Code")
+    _ns_arg(doctor)
+    doctor.add_argument("--no-models", action="store_true", help="don't call the models")
+    doctor.set_defaults(func=_cmd_doctor)
 
     mcp = sub.add_parser("mcp", help="run the MCP server")
     mcp.add_argument("--transport", choices=("stdio", "http"), default="stdio")
@@ -126,6 +145,34 @@ def _namespace(args: argparse.Namespace) -> str:
     from remfold.config import get_settings
 
     return args.namespace or get_settings().namespace
+
+
+def _cmd_setup(args: argparse.Namespace) -> int:
+    import psycopg
+
+    from remfold.core.migrate import MigrationError
+    from remfold.setup_claude import SetupError, remove, setup
+
+    run = remove if args.remove else setup
+    try:
+        run(args.scope, namespace=args.namespace, dry_run=args.dry_run)
+    except psycopg.OperationalError as exc:
+        return _fail("setup", f"cannot connect to the database, nothing was changed: {exc}")
+    except (SetupError, MigrationError, ValueError, OSError) as exc:
+        return _fail("setup", exc)
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    import asyncio
+
+    from remfold.doctor import run_checks
+
+    try:
+        namespace = _namespace(args)
+    except ValueError as exc:
+        return _fail("doctor", f"invalid settings: {exc}")
+    return asyncio.run(run_checks(namespace, models=not args.no_models))
 
 
 def _cmd_mcp(args: argparse.Namespace) -> int:

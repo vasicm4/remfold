@@ -9,6 +9,7 @@ enabled, dropped afterwards.
 """
 
 import os
+import tempfile
 import urllib.request
 import uuid
 from collections.abc import Iterator
@@ -19,6 +20,8 @@ from psycopg import sql
 
 # `pytest -s` gives the CLI a real terminal: don't ask PyPI from tests.
 os.environ["REMFOLD_UPDATE_CHECK"] = "false"
+# Nor read, or write, this user's own Remfold settings.
+os.environ["XDG_CONFIG_HOME"] = tempfile.mkdtemp(prefix="remfold-test-config-")
 
 PG_IMAGE = "pgvector/pgvector:pg16"
 

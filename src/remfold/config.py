@@ -1,4 +1,8 @@
-"""Runtime settings, read from REMFOLD_* environment variables or a .env file.
+"""Runtime settings, read from REMFOLD_* environment variables, a .env file in
+the current folder, or the user's own ~/.config/remfold/.env, in that order.
+
+The last one is for Claude Code's hooks and MCP server, which are started from
+whatever project it is in. `remfold setup claude-code` writes it.
 
 Defaults run everything locally through Ollama. Any LiteLLM model name works
 instead, for example `openai/gpt-4o-mini` with `embedding_dim=1536`.
@@ -20,6 +24,17 @@ def default_cache_dir() -> Path:
     """
     base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
     return Path(base) / "remfold"
+
+
+def user_env_file() -> Path:
+    """The per-user settings file ($XDG_CONFIG_HOME/remfold/.env, else under ~/.config)."""
+    base = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+    return Path(base) / "remfold" / ".env"
+
+
+def env_files() -> tuple[Path, Path]:
+    """The settings files, the one that wins last."""
+    return user_env_file(), Path(".env")
 
 
 class Settings(BaseSettings):
@@ -132,5 +147,7 @@ def export_api_keys(env_file: str | Path = ".env") -> list[str]:
 
 @lru_cache
 def get_settings() -> Settings:
-    export_api_keys()
-    return Settings()
+    files = env_files()
+    for file in reversed(files):  # a key that is already set wins
+        export_api_keys(file)
+    return Settings(_env_file=files)
