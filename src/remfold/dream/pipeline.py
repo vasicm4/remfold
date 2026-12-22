@@ -7,9 +7,12 @@ so a failed dream leaves its episodes to be dreamed again. So does a session
 the model gives no usable reply for: the others are dreamed without it.
 """
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from uuid import UUID
 
+from psycopg import AsyncConnection
 from psycopg_pool import AsyncConnectionPool
 
 from remfold.core.episodes import EpisodeStore
@@ -40,6 +43,38 @@ class DreamReport:
     applied: ApplyResult | None = None
     consolidated: ApplyResult | None = None
     skipped: str | None = None  # why nothing ran: no new sessions, or another dream
+
+
+@asynccontextmanager
+async def dream_lock(
+    pool: AsyncConnectionPool, namespace: str
+) -> AsyncIterator[AsyncConnection | None]:
+    """Hold `namespace`'s dream lock, so no dream runs in it meanwhile. Yields
+    the connection holding it, or None if a dream (or a forget) already has it."""
+    async with pool.connection() as conn:
+        # The advisory lock is per session, so no transaction may wrap it.
+        # The connection goes back to the pool as it came.
+        autocommit = conn.autocommit
+        await conn.set_autocommit(True)
+        try:
+            got = await (
+                await conn.execute(
+                    "SELECT pg_try_advisory_lock(hashtextextended('remfold.dream:' || %s, 0))",
+                    (namespace,),
+                )
+            ).fetchone()
+            if not got or not got[0]:
+                yield None
+                return
+            try:
+                yield conn
+            finally:
+                await conn.execute(
+                    "SELECT pg_advisory_unlock(hashtextextended('remfold.dream:' || %s, 0))",
+                    (namespace,),
+                )
+        finally:
+            await conn.set_autocommit(autocommit)
 
 
 class Dreamer:
@@ -73,36 +108,17 @@ class Dreamer:
         sessions); False never does.
         """
         report = DreamReport(namespace)
-        async with self.pool.connection() as lock_conn:
-            # The advisory lock is per session, so no transaction may wrap it.
-            # The connection goes back to the pool as it came.
-            autocommit = lock_conn.autocommit
-            await lock_conn.set_autocommit(True)
-            got = await (
-                await lock_conn.execute(
-                    "SELECT pg_try_advisory_lock(hashtextextended('remfold.dream:' || %s, 0))",
-                    (namespace,),
-                )
-            ).fetchone()
-            try:
-                if not got or not got[0]:
-                    report.skipped = "another dream is running for this namespace"
-                    return report
-                try:
-                    # Holding the lock, any run still marked running was interrupted.
-                    await lock_conn.execute(
-                        "UPDATE dream_runs SET status = 'failed', finished_at = now(), "
-                        "error = 'interrupted' WHERE namespace = %s AND status = 'running'",
-                        (namespace,),
-                    )
-                    await self._dream(report, consolidate)
-                finally:
-                    await lock_conn.execute(
-                        "SELECT pg_advisory_unlock(hashtextextended('remfold.dream:' || %s, 0))",
-                        (namespace,),
-                    )
-            finally:
-                await lock_conn.set_autocommit(autocommit)
+        async with dream_lock(self.pool, namespace) as lock_conn:
+            if lock_conn is None:
+                report.skipped = "another dream is running for this namespace"
+                return report
+            # Holding the lock, any run still marked running was interrupted.
+            await lock_conn.execute(
+                "UPDATE dream_runs SET status = 'failed', finished_at = now(), "
+                "error = 'interrupted' WHERE namespace = %s AND status = 'running'",
+                (namespace,),
+            )
+            await self._dream(report, consolidate)
         return report
 
     async def _dream(self, report: DreamReport, consolidate: bool | None) -> None:

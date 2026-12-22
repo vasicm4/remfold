@@ -1,6 +1,6 @@
 """Command-line entry point:
 
-remfold init | mcp | hook | dream | worker | inspect | rollback | export
+remfold init | mcp | hook | dream | worker | inspect | rollback | forget | export
 """
 
 import argparse
@@ -79,6 +79,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rollback.set_defaults(func=_cmd_rollback)
 
+    forget = sub.add_parser("forget", help="erase something from memory for good")
+    _ns_arg(forget)
+    what = forget.add_mutually_exclusive_group(required=True)
+    what.add_argument("--text", help="replace this text with [forgotten] everywhere")
+    what.add_argument("--session", metavar="ID", help="erase one session's steps")
+    what.add_argument("--all", action="store_true", help="erase the whole namespace")
+    forget.add_argument(
+        "--yes", action="store_true", help="erase; without it, only show what would go"
+    )
+    forget.set_defaults(func=_cmd_forget)
+
     export = sub.add_parser("export", help="write memory out as markdown files")
     _ns_arg(export)
     export.add_argument("--out", help="directory (default: ./remfold-export/<namespace>)")
@@ -131,7 +142,9 @@ def _run(command: str, coro) -> int:  # noqa: ANN001
 
     import psycopg
 
+    from remfold.core.episodes import EpisodeNotFound
     from remfold.core.files import MemoryFileError
+    from remfold.core.migrate import MigrationError
     from remfold.dream.rollback import RollbackConflict
     from remfold.dream.runs import DreamRunNotFound
     from remfold.export import ExportError
@@ -142,19 +155,27 @@ def _run(command: str, coro) -> int:  # noqa: ANN001
         return _fail(command, f"cannot connect to the database: {exc}")
     except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn):
         return _fail(command, "the database schema is missing or out of date; run `remfold init`")
-    except (DreamRunNotFound, RollbackConflict, ExportError, MemoryFileError, ValueError) as exc:
+    except (
+        DreamRunNotFound,
+        EpisodeNotFound,
+        RollbackConflict,
+        ExportError,
+        MemoryFileError,
+        MigrationError,
+        ValueError,
+    ) as exc:
         return _fail(command, exc)
     except KeyboardInterrupt:
         return 130
 
 
-def _uuid(value: str):  # noqa: ANN202
+def _uuid(value: str, what: str = "dream"):  # noqa: ANN202
     from uuid import UUID
 
     try:
         return UUID(value)
     except ValueError:
-        raise ValueError(f"not a dream ID: {value!r}") from None
+        raise ValueError(f"not a {what} ID: {value!r}") from None
 
 
 def _cmd_dream(args: argparse.Namespace) -> int:
@@ -302,6 +323,35 @@ def _cmd_rollback(args: argparse.Namespace) -> int:
             await memory.close()
 
     return _run("rollback", go())
+
+
+def _cmd_forget(args: argparse.Namespace) -> int:
+    async def go() -> int:
+        from remfold.core.cache import CACHE_FILE
+        from remfold.forget import report_text
+
+        session = _uuid(args.session, "session") if args.session else None
+        # The schema is brought up to date first: older ones refuse to change
+        # the append-only tables.
+        memory = await _connect(run_worker=args.yes, init_schema=True)
+        try:
+            report = await memory.forget(
+                _namespace(args),
+                text=args.text,
+                session=session,
+                everything=args.all,
+                dry_run=not args.yes,
+            )
+            cache = memory.settings.cache_dir
+            left_alone = args.text is None and cache and (cache / CACHE_FILE).exists()
+            print(report_text(report, cache_path=str(cache / CACHE_FILE) if left_alone else None))
+            if args.yes:
+                await memory.flush(max_wait=120)  # embed the redacted text
+            return 1 if report.cache_error else 0
+        finally:
+            await memory.close()
+
+    return _run("forget", go())
 
 
 def _cmd_export(args: argparse.Namespace) -> int:

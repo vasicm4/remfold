@@ -92,7 +92,8 @@ async def rollback_dream(
         if redream:
             cur = await conn.execute(
                 "UPDATE episodes SET dreamed_at = NULL WHERE id = ANY("
-                "SELECT unnest(episodes_in) FROM dream_runs WHERE id = %s) AND namespace = %s",
+                "SELECT unnest(episodes_in) FROM dream_runs WHERE id = %s) AND namespace = %s "
+                "AND NOT metadata ? 'forgotten'",  # `remfold forget` left nothing to read
                 (run_id, namespace),
             )
             result.episodes_reopened = cur.rowcount
