@@ -370,6 +370,13 @@ Known and left for later:
     - Masked by mistake: any quoted `token` or `*_KEY` (every word of a logprobs dump), paths, `reply.token`. On 4,000 files of installed packages, matches fell from 2,085 to 398.
     - `forget` left a secret in a waiting dream when an edit named it without its setting, or joined it to text in the file. Such a dream is now discarded.
     - Metadata with keys that are not text crashed logging.
+  - **Backfill:**
+    - An old session could replace newer facts when the last dream had failed after writing, was interrupted, waited for review or was still running. All but undone and discarded dreams count now, and a backfill holds the dream lock.
+    - One bad file (JSON nested thousands deep, a name that is not UTF-8) stopped the whole run.
+    - A step without a date was dated today. It takes its neighbour's date now, or the file's. A date in the future counts as none; one such session made every later backfill search-only.
+    - A rewritten transcript lost its new lines silently. Each logged session now keeps a hash of its last line, to go on from there or to say that it can't tell.
+    - Also: the same session in two folders, symlinked projects, unreadable folders, counts taken before the file grew, search showing dates in the server's time zone.
+    - An option given an empty value was ignored in every command, so `forget --all --namespace "$UNSET"` meant the default namespace.
 
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 

@@ -220,7 +220,8 @@ remfold backfill --project . --since 2026-11-01
 It reads Claude Code's own transcripts (`~/.claude/projects`), keeps the dates sessions really
 happened on, and skips what is logged already, so it is safe to run again. Once the memory has
 dreamed, sessions older than those it dreamed are only added to search: dreaming them now could
-replace a newer fact with an outdated one. `--dream-old` dreams them anyway.
+replace a newer fact with an outdated one. `--dream-old` dreams them anyway; decide before `--yes`,
+since what is logged already is skipped from then on.
 
 Hooks never block Claude Code: if the database is down they print a warning
 and exit 0.
@@ -288,7 +289,8 @@ What to know before relying on it:
 - `--text` and `--secrets` also change a dream waiting for review. If approving it could still
   write the text, it is discarded, and the next dream reads its sessions again without the text.
 - A Claude Code session is logged when it ends, so forget after it ends. After `--all`, resuming
-  an old session logs its whole transcript again, and so does `remfold backfill`.
+  an old session logs its whole transcript again, and so does `remfold backfill`. A backfill also
+  logs transcripts it has not logged before, whatever was forgotten with `--text` in the meantime.
 - `--text` and `--secrets` also clean this machine's cache of model replies (`REMFOLD_CACHE_DIR`).
   `--session` and `--all` can't tell whose a cached reply is, so they leave it and print where it is.
 - Database backups, exported files, Claude Code's own transcripts and your model provider's logs

@@ -31,7 +31,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="user",
         help="all your projects (the default), or only the current folder",
     )
-    setup.add_argument("--namespace", help="whose memory; the default is the one in the settings")
+    setup.add_argument(
+        "--namespace", type=_given, help="whose memory; the default is the one in the settings"
+    )
     setup.add_argument("--dry-run", action="store_true", help="only show what would change")
     setup.add_argument("--remove", action="store_true", help="disconnect; the memory is kept")
     setup.set_defaults(func=_cmd_setup)
@@ -56,10 +58,14 @@ def build_parser() -> argparse.ArgumentParser:
     backfill = sub.add_parser("backfill", help="log the Claude Code sessions from before Remfold")
     _ns_arg(backfill)
     backfill.add_argument(
-        "--path", metavar="DIR", help="the transcripts (default: ~/.claude/projects)"
+        "--path", type=_given, metavar="DIR", help="the transcripts (default: ~/.claude/projects)"
     )
-    backfill.add_argument("--project", metavar="DIR", help="only sessions run in this folder")
-    backfill.add_argument("--since", metavar="YYYY-MM-DD", help="only sessions active since then")
+    backfill.add_argument(
+        "--project", type=_given, metavar="DIR", help="only sessions run in this folder"
+    )
+    backfill.add_argument(
+        "--since", type=_given, metavar="YYYY-MM-DD", help="only sessions active since then"
+    )
     backfill.add_argument(
         "--dream-old",
         action="store_true",
@@ -154,8 +160,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _given(value: str) -> str:
+    """An option's value. Empty is a mistake, most likely a variable that is not
+    set: `forget --all --namespace "$USR"` must not take the default one."""
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must not be empty")
+    return value
+
+
 def _ns_arg(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--namespace", help="whose memory; overrides REMFOLD_NAMESPACE")
+    parser.add_argument(
+        "--namespace", type=_given, help="whose memory; overrides REMFOLD_NAMESPACE"
+    )
 
 
 def _namespace(args: argparse.Namespace) -> str:

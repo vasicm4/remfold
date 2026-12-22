@@ -37,7 +37,14 @@ MARKER = "[forgotten]"
 # What a forgotten session's row keeps. The Claude Code hook reads these to log
 # only the new lines of a resumed session; without them it would log it all again.
 SESSION_KEYS = frozenset(
-    {"source", "claude_session_id", "transcript_from", "transcript_lines", "continues"}
+    {
+        "source",
+        "claude_session_id",
+        "transcript_from",
+        "transcript_lines",
+        "logged_at",
+        "continues",
+    }
 )
 # Values the code depends on, never replaced even if they match the text.
 _EPISODE_KEEP = SESSION_KEYS | {"closed_by"}
