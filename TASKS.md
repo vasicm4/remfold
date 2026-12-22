@@ -312,4 +312,17 @@ Known and left for later:
   - A non-LLM error in the consolidate pass left the run `running`, which also blocked its rollback. It is now finished as failed.
   - Rollback took a path the dream itself freed and reused (merge source, then add) for a re-creation after the dream and asked for `--force`.
   - Also: `dream()` gave its lock connection back to the pool with autocommit off. It now restores the connection's setting.
-  - Not fixed, needs a decision: one session that always makes the extract call fail blocks every later dream in its namespace, since each dream retries the same oldest sessions.
+  - Not fixed, needs a decision: one session that always makes the extract call fail blocks every later dream in its namespace, since each dream retries the same oldest sessions. (Fixed on Dec 22, below.)
+- **Fixed after 0.1.2: the Dec 22 bug review.** A second read of `src/`, each bug reproduced by a failing test first (`tests/test_regressions.py`, `tests/test_chunking.py`, `tests/test_dream_cli.py`):
+  - Findings became operations against the memory read before the model calls. If an agent changed the line meanwhile, the correction was rejected while its session was still marked dreamed. They are now worked out inside the write transaction.
+  - Consolidate could delete a whole file that had changed since the model saw it, or that was only listed by summary. Such a delete is now rejected.
+  - Split and merge missed some lost entries: only a-z and 0-9 counted as words, and a changed number passed as a rewording. Words of any script now count, and every number must survive. Entries are added back with their line breaks (a code block used to be squashed onto one line).
+  - A session the model gives no usable reply for is skipped, stays undreamed and is named in the run's `error`; the others go through. An outage, or no session getting through, still fails the dream. The skipped session is tried again by every dream.
+  - The session-end hook split transcript lines at U+2028 and similar characters, losing the message, and half an emoji made the whole session fail to store every time.
+  - A session that went on after the worker closed it for being idle logged nothing more. It now continues in a follow-on episode (`continues` in its metadata).
+  - One step that could not be embedded, alone in the queue, kept memory files from being embedded.
+  - Chunking took a one-line "```code```" for a fence that never closes, and closed a long fence at a shorter one inside it.
+  - Rollback asked for `--force` when the path of a file the dream had both created and removed was used again later.
+  - Structured tool results were logged with `\u` escapes, which search could not match.
+  - `remfold hook` exits 0 on invalid settings too, `remfold worker --once` exits 1 if a dream failed, and `~` works in `REMFOLD_CACHE_DIR`.
+  - Not fixed: the embedding worker holds row locks while it waits for the model, so a slow model can delay writes to the same memory files.
