@@ -1,8 +1,19 @@
 """Async connection pool with pgvector types registered on every connection."""
 
 from pgvector.psycopg import register_vector_async
-from psycopg import AsyncConnection
+from psycopg import AsyncConnection, ProgrammingError
+from psycopg.conninfo import conninfo_to_dict
 from psycopg_pool import AsyncConnectionPool
+
+
+def database_name(database_url: str) -> str:
+    """Which database it is, without the password. Raises `ValueError` if the
+    URL is not valid, and does not repeat it: libpq's own message does."""
+    try:
+        info = conninfo_to_dict(database_url)
+    except ProgrammingError:
+        raise ValueError("REMFOLD_DATABASE_URL is not a valid connection string") from None
+    return f"{info.get('dbname', '')} on {info.get('host', 'localhost')}:{info.get('port', 5432)}"
 
 
 async def _configure(conn: AsyncConnection) -> None:

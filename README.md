@@ -173,13 +173,29 @@ the Claude Code CLI.
 
 ## Use it from Claude Code (MCP)
 
-Start Postgres (`docker compose up -d --wait`), then add the server. It
-creates its tables on first start, and serves one namespace (whose memory),
-from `REMFOLD_NAMESPACE` or `--namespace`:
+Start Postgres (`docker compose up -d --wait`), then connect Claude Code:
+
+```bash
+remfold setup claude-code               # --dry-run first shows what it would change
+remfold doctor                          # checks the database, the models, the server and the hooks
+```
+
+Without an install, `uvx remfold setup claude-code` works too. Setup creates the tables, adds the
+MCP server, and adds two hooks to `~/.claude/settings.json`, keeping everything else in it and a
+backup. It can be run again, for example after moving the clone. `--namespace` picks whose memory
+to use, `--scope local` connects only the current folder, and `--remove` disconnects again. A hook
+of yours that does more than call Remfold is left as it is.
+
+Claude Code starts the hooks from whatever project you are in, where Remfold's own `.env` is not
+found. So setup also saves the settings that are not defaults (never API keys) in
+`~/.config/remfold/.env`. Every command reads that file; a `.env` in the current folder and
+environment variables win over it.
+
+To do it by hand, add the server and the hooks in
+[`examples/claude_code/settings.json`](examples/claude_code/settings.json):
 
 ```bash
 claude mcp add remfold -e REMFOLD_NAMESPACE=$USER -- uvx remfold mcp
-# from a checkout: claude mcp add remfold -- uv --directory /path/to/remfold run remfold mcp
 ```
 
 That gives the agent five tools: `search_memory`, `fetch_memory`,
@@ -187,15 +203,26 @@ That gives the agent five tools: `search_memory`, `fetch_memory`,
 `memory://index` resource and a `memory` prompt. `remfold mcp --transport http`
 serves the same over streamable HTTP on `127.0.0.1:8765/mcp`.
 
-An MCP server only answers tool calls. To load `memory.md` into every
-session and log sessions for search and dreaming, also add the hooks in
-[`examples/claude_code/settings.json`](examples/claude_code/settings.json) to
-`~/.claude/settings.json` or `.claude/settings.json`:
+An MCP server only answers tool calls. The hooks do the rest:
 
 - `remfold hook session-start` adds the usage instructions and the
   `memory.md` index to the session's context.
 - `remfold hook session-end` logs the transcript as an episode. A resumed
   session only logs its new lines.
+
+To start with what you have already worked on, log the sessions from before Remfold:
+
+```bash
+remfold backfill                        # what it would log: sessions, dates, folders
+remfold backfill --yes                  # log them; then run `remfold dream`
+remfold backfill --project . --since 2026-11-01
+```
+
+It reads Claude Code's own transcripts (`~/.claude/projects`), keeps the dates sessions really
+happened on, and skips what is logged already, so it is safe to run again. Once the memory has
+dreamed, sessions older than those it dreamed are only added to search: dreaming them now could
+replace a newer fact with an outdated one. `--dream-old` dreams them anyway; decide before `--yes`,
+since what is logged already is skipped from then on.
 
 Hooks never block Claude Code: if the database is down they print a warning
 and exit 0.
@@ -219,6 +246,22 @@ remfold inspect --dream <id>        # what a dream did, including the changes it
 remfold rollback --dream <id>       # undo it (--redream to dream its sessions again)
 remfold export --out ./memory       # the memory as plain markdown files
 ```
+
+### Review a dream before it changes memory
+
+```bash
+remfold dream --review              # dream, but only propose the changes, as a diff
+remfold review                      # show the proposal again
+remfold review --approve            # write exactly what was shown, with no model call
+remfold review --discard            # drop it (--redream to dream its sessions again)
+```
+
+`REMFOLD_DREAM_REVIEW=true` makes every dream wait like this, the worker's too. One proposal waits
+at a time, and no other dream runs in that memory until it is settled. If a file it touches changes
+in the meantime, it can't be approved any more: discard it with `--redream` and dream again. The
+commands printed under a proposal name it with `--dream <id>`, so they never settle a later one. From
+Python: `memory.dream(ns, review=True)`, `memory.review(ns)`, `memory.approve_dream(ns)` and
+`memory.discard_dream(ns)`.
 
 The worker also closes sessions idle for `REMFOLD_EPISODE_IDLE_HOURS` (default 12), so a crashed agent's session still gets dreamed. From Python, call `await memory.dream("alice")`.
 
@@ -244,9 +287,12 @@ What to know before relying on it:
   `remfold inspect` and run it again for other wordings. If a file's *path* contains the text, it
   is reported, not renamed.
 - `--session` leaves the facts that dreams took from the session. It lists those dreams and the
-  files they changed.
+  files they changed. A dream still waiting for review that read the session is discarded.
+- `--text` and `--secrets` also change a dream waiting for review. If approving it could still
+  write the text, it is discarded, and the next dream reads its sessions again without the text.
 - A Claude Code session is logged when it ends, so forget after it ends. After `--all`, resuming
-  an old session logs its whole transcript again.
+  an old session logs its whole transcript again, and so does `remfold backfill`. A backfill also
+  logs transcripts it has not logged before, whatever was forgotten with `--text` in the meantime.
 - `--text` and `--secrets` also clean this machine's cache of model replies (`REMFOLD_CACHE_DIR`).
   `--session` and `--all` can't tell whose a cached reply is, so they leave it and print where it is.
 - Database backups, exported files, Claude Code's own transcripts and your model provider's logs

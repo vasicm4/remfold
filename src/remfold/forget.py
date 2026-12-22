@@ -18,6 +18,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from functools import partial
+from typing import Any
 from uuid import UUID
 
 from psycopg import AsyncConnection
@@ -28,13 +29,22 @@ from remfold.core.files import FileBatch, FileStore, MemoryFile, normalize_text
 from remfold.core.index import summarize
 from remfold.core.redact import Rewriter, SecretRedactor
 from remfold.dream.pipeline import dream_lock
+from remfold.dream.review import NoProposal, StaleProposal, apply_proposal, pending_run
+from remfold.dream.runs import DreamRun
 
 MARKER = "[forgotten]"
 
 # What a forgotten session's row keeps. The Claude Code hook reads these to log
 # only the new lines of a resumed session; without them it would log it all again.
 SESSION_KEYS = frozenset(
-    {"source", "claude_session_id", "transcript_from", "transcript_lines", "continues"}
+    {
+        "source",
+        "claude_session_id",
+        "transcript_from",
+        "transcript_lines",
+        "logged_at",
+        "continues",
+    }
 )
 # Values the code depends on, never replaced even if they match the text.
 _EPISODE_KEEP = SESSION_KEYS | {"closed_by"}
@@ -57,6 +67,8 @@ class ForgetReport:
     paths_kept: list[str] = field(default_factory=list)  # paths that contain the text
     read_by: list[UUID] = field(default_factory=list)  # dreams that read the session
     derived: list[str] = field(default_factory=list)  # files those dreams changed
+    proposal_dropped: bool = False  # the dream in review, which could bring it back
+    masking: bool = False  # it looked for secrets, not for a text
     secrets: Counter[str] = field(default_factory=Counter)  # what was masked, by kind
     cache_entries: int = 0
     cache_error: str | None = None  # the database is done, the cache is not
@@ -70,6 +82,7 @@ class ForgetReport:
             or self.dreams
             or self.files
             or self.cache_entries
+            or self.proposal_dropped
         )
 
 
@@ -135,6 +148,7 @@ async def forget(
         work = partial(_forget_text, report=report, r=Redactor(text))
     elif secrets:
         redactor = SecretRedactor()
+        report.masking = True
         report.secrets = redactor.found
         work = partial(_forget_text, report=report, r=redactor)
     elif session is not None:
@@ -208,20 +222,46 @@ async def _forget_text(batch: FileBatch, report: ForgetReport, r: Rewriter) -> N
         "UPDATE file_versions SET content = %s, reason = %s WHERE id = %s",
         lambda row: (r.text(row[0]), r.text(row[1])),
     )
+    old = await _pending_proposal(batch)
+
+    def ops(value: Any) -> Any:
+        # An edit names the text it replaces: a password alone, without the
+        # name it was given in the file.
+        value = r.json(value, _OPS_KEEP)
+        return r.without_found(value) if isinstance(r, SecretRedactor) else value
+
+    def in_proposal(proposal: dict[str, Any] | None) -> dict[str, Any] | None:
+        # The operations and paths change as the files do, so what is left can
+        # still be approved. The structure stays, whatever the text is.
+        if proposal is None:
+            return None
+        stages = [{**stage, "ops": ops(stage["ops"])} for stage in proposal["stages"]]
+        return {"stages": stages, "base": r.json(proposal["base"])}
+
     report.dreams = await _rewrite(
         conn,
         report,
-        "SELECT id, ops_applied, ops_rejected, error FROM dream_runs "
+        "SELECT id, ops_applied, ops_rejected, error, proposal FROM dream_runs "
         "WHERE namespace = %s ORDER BY id",
-        "UPDATE dream_runs SET ops_applied = %s, ops_rejected = %s, error = %s WHERE id = %s",
-        lambda row: (r.json(row[0], _OPS_KEEP), r.json(row[1], _OPS_KEEP), maybe(row[2])),
+        "UPDATE dream_runs SET ops_applied = %s, ops_rejected = %s, error = %s, proposal = %s "
+        "WHERE id = %s",
+        lambda row: (
+            ops(row[0]),
+            ops(row[1]),
+            maybe(row[2]),
+            in_proposal(row[3]),
+        ),
     )
+    redacted = []
     for file in await batch.list_files():
         content = r.text(file.content)
-        if content == file.content:
-            continue
-        report.files.append(file.path)
-        if not report.dry_run:
+        if content != file.content:
+            redacted.append((file, content))
+    report.files = [file.path for file, _ in redacted]
+    if old:
+        await _check_proposal(batch, report, r, old, in_proposal(old.proposal), redacted)
+    if not report.dry_run:
+        for file, content in redacted:
             await _replace_content(batch, file, content)
     rows = await (
         await conn.execute(
@@ -230,6 +270,50 @@ async def _forget_text(batch: FileBatch, report: ForgetReport, r: Rewriter) -> N
         )
     ).fetchall()
     report.paths_kept = [path for (path,) in rows if r.found_in(path)]
+
+
+async def _pending_proposal(batch: FileBatch) -> DreamRun | None:
+    try:
+        return await pending_run(batch)
+    except NoProposal:
+        return None
+
+
+async def _check_proposal(
+    batch: FileBatch,
+    report: ForgetReport,
+    r: Rewriter,
+    run: DreamRun,
+    proposal: dict[str, Any] | None,
+    redacted: list[tuple[MemoryFile, str]],
+) -> None:
+    """Drop the waiting dream if approving it could still write the text, such
+    as when an edit joins half of it to the half in the file, or if forgetting
+    broke it. Its sessions, which no longer have the text, are dreamed again."""
+    assert proposal is not None
+    fresh = SecretRedactor() if isinstance(r, SecretRedactor) else r  # `r` keeps count
+    changed = batch.changed
+    async with batch.conn.transaction(force_rollback=True):
+        for file, content in redacted:
+            await _replace_content(batch, file, content)
+        try:
+            await apply_proposal(batch, replace(run, proposal=proposal))
+            files = await batch.list_files()
+            drop = any(fresh.found_in(f.content) for f in files)
+        except StaleProposal:
+            drop = proposal != run.proposal or bool(redacted)
+    batch.changed = changed
+    report.proposal_dropped = drop
+    if drop and not report.dry_run:
+        await _drop_proposal(batch.conn, run.id)
+
+
+async def _drop_proposal(conn: AsyncConnection, run_id: UUID) -> None:
+    await conn.execute(
+        "UPDATE dream_runs SET status = 'discarded', proposal = NULL, ops_rejected = '[]' "
+        "WHERE id = %s",
+        (run_id,),
+    )
 
 
 async def _replace_content(batch: FileBatch, file: MemoryFile, content: str) -> None:
@@ -264,7 +348,7 @@ async def _forget_session(batch: FileBatch, report: ForgetReport, session: UUID)
     runs = await (
         await conn.execute(
             "SELECT id FROM dream_runs WHERE namespace = %s AND %s = ANY(episodes_in) "
-            "ORDER BY started_at",
+            "AND status NOT IN ('proposed', 'discarded') ORDER BY started_at",
             (ns, session),
         )
     ).fetchall()
@@ -277,8 +361,23 @@ async def _forget_session(batch: FileBatch, report: ForgetReport, session: UUID)
         )
     ).fetchall()
     report.derived = [path for (path,) in paths]
+    row = await (
+        await conn.execute(
+            "SELECT count(*) FROM dream_runs WHERE namespace = %s AND %s = ANY(episodes_in) "
+            "AND status = 'proposed'",
+            (ns, session),
+        )
+    ).fetchone()
+    report.proposal_dropped = bool(row and row[0])
     if report.dry_run:
         return
+    # What a dream proposed from the session is not in memory yet, and approving
+    # it would write it. The dream's other sessions are left for the next one.
+    await conn.execute(
+        "UPDATE dream_runs SET status = 'discarded', proposal = NULL, ops_rejected = '[]' "
+        "WHERE namespace = %s AND %s = ANY(episodes_in) AND status IN ('proposed', 'discarded')",
+        (ns, session),
+    )
     kept = {k: v for k, v in metadata.items() if k in SESSION_KEYS} | {"forgotten": True}
     await conn.execute("DELETE FROM steps WHERE episode_id = %s", (session,))
     await conn.execute(
@@ -332,6 +431,8 @@ def _count(n: int, one: str, many: str | None = None) -> str:
 def report_text(report: ForgetReport, *, cache_path: str | None = None) -> str:
     """The report for `remfold forget`. `cache_path` is named when the cache
     was left alone."""
+    # In a path or a setting's name there may be a secret too.
+    shown = SecretRedactor().text if report.masking else str
     if not report.found:
         lines = [f"Nothing to forget in namespace {report.namespace}."]
     else:
@@ -343,18 +444,21 @@ def report_text(report: ForgetReport, *, cache_path: str | None = None) -> str:
             f"  {_count(report.dreams, 'dream record')}, "
             f"{_count(report.cache_entries, 'cached model reply', 'cached model replies')}",
         ]
-        lines += [f"  file {path}" for path in report.files]
+        lines += [f"  file {shown(path)}" for path in report.files]
     if report.secrets:
         lines.append("Secrets found, counting every copy:")
-        lines += [f"  {kind}: {n}" for kind, n in sorted(report.secrets.items())]
+        lines += [f"  {shown(kind)}: {n}" for kind, n in sorted(report.secrets.items())]
     if report.paths_kept:
         lines.append("Not changed, the text is in the path itself:")
-        lines += [f"  {path}" for path in report.paths_kept]
+        lines += [f"  {shown(path)}" for path in report.paths_kept]
     if report.read_by:
         lines.append("Facts from this session may remain. Dreams that read it:")
         lines += [f"  {run_id}" for run_id in report.read_by]
         lines.append("and the files they changed:")
         lines += [f"  {path}" for path in report.derived] or ["  (none)"]
+    if report.proposal_dropped:
+        verb = "Would discard" if report.dry_run else "Discarded"
+        lines.append(f"{verb} the dream waiting for review. Dream again to replace it.")
     if cache_path and report.found:
         lines.append(f"Not changed: cached model replies in {cache_path}")
     if report.cache_error:

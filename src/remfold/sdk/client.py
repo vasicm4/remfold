@@ -29,6 +29,8 @@ from remfold.core.migrate import migrate
 from remfold.core.redact import Rewriter, SecretRedactor
 from remfold.core.search import Searcher
 from remfold.dream.pipeline import Dreamer, DreamReport
+from remfold.dream.review import Review, approve, discard, review
+from remfold.dream.runs import DreamRun
 from remfold.forget import ForgetReport, Redactor, forget
 from remfold.plugins import DEFAULT_INLINE_CHARS, MemoryPlugin, build_memory_prompt
 from remfold.tools import MemoryTools
@@ -128,13 +130,39 @@ class Remfold:
             episodes=self.episodes,
             max_input_chars=s.dream_max_input_chars,
             memory_chars=s.dream_memory_chars,
+            review=s.dream_review,
         )
 
     async def dream(
-        self, namespace: str, *, consolidate: bool | None = None, chat: ChatModel | None = None
+        self,
+        namespace: str,
+        *,
+        consolidate: bool | None = None,
+        review: bool | None = None,
+        chat: ChatModel | None = None,
     ) -> DreamReport:
-        """Dream now: fold the sessions not yet dreamed into `namespace`'s memory."""
-        return await self.dreamer(chat).dream(namespace, consolidate=consolidate)
+        """Dream now: fold the sessions not yet dreamed into `namespace`'s memory.
+
+        With `review` (default: the `dream_review` setting) the changes are only
+        proposed. See `review`, `approve_dream` and `discard_dream`.
+        """
+        return await self.dreamer(chat).dream(namespace, consolidate=consolidate, review=review)
+
+    async def review(self, namespace: str) -> Review | None:
+        """The dream waiting for review in `namespace`, with what it would change."""
+        return await review(self.files, namespace)
+
+    async def approve_dream(self, namespace: str, run_id: UUID | None = None) -> DreamRun:
+        """Write the waiting dream's changes. Raises `NoProposal`, or
+        `StaleProposal` if memory has changed under it. Pass the `run_id` of the
+        dream that was reviewed, in case another one waits by now."""
+        return await approve(self.files, namespace, run_id)
+
+    async def discard_dream(
+        self, namespace: str, run_id: UUID | None = None, *, redream: bool = False
+    ) -> DreamRun:
+        """Drop the waiting dream. Its sessions count as dreamed, unless `redream`."""
+        return await discard(self.files, namespace, run_id, redream=redream)
 
     async def forget(
         self,
@@ -165,13 +193,16 @@ class Remfold:
         if not dry_run and self.worker:
             self.worker.notify()  # redacted text needs new embeddings
         if text is not None or secrets:
-            redactor = SecretRedactor() if text is None else Redactor(text)
+            secret = SecretRedactor() if text is None else None
+            redactor = secret or Redactor(text or "")
             try:
                 report.cache_entries = await asyncio.to_thread(
                     self._forget_cached, redactor, dry_run
                 )
             except sqlite3.Error as exc:
                 report.cache_error = str(exc)
+            if secret:
+                report.secrets.update(secret.found)
         return report
 
     def _forget_cached(self, redactor: Rewriter, dry_run: bool) -> int:

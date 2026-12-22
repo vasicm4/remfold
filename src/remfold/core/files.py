@@ -28,7 +28,7 @@ from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
-from psycopg import AsyncConnection
+from psycopg import AsyncConnection, Rollback
 from psycopg.rows import class_row
 from psycopg_pool import AsyncConnectionPool
 
@@ -328,13 +328,16 @@ class FileStore:
     # ------------------------------------------------------------ writes
 
     @asynccontextmanager
-    async def batch(self, namespace: str) -> AsyncIterator["FileBatch"]:
+    async def batch(self, namespace: str, *, dry_run: bool = False) -> AsyncIterator["FileBatch"]:
         """Several changes in one transaction under the namespace lock.
 
         The index is regenerated once at the end, and nothing is visible to
         others until the block exits. An exception rolls every change back.
         `FileBatch.conn` is the transaction's connection, for writing other
         rows (such as a dream run's bookkeeping) atomically with the files.
+
+        With `dry_run` everything is rolled back at the end, to see inside the
+        block what the changes would do.
         """
         _check_namespace(namespace)
         async with self.pool.connection() as conn:
@@ -342,9 +345,11 @@ class FileStore:
                 await self._lock_namespace(conn, namespace)
                 batch = FileBatch(self, conn, namespace)
                 yield batch
+                if dry_run:
+                    raise Rollback  # ends the transaction, and stops here
                 if batch.changed:
                     await self._after_change(conn, namespace)
-            if batch.changed and self.on_write:
+            if batch.changed and self.on_write and not dry_run:
                 self.on_write()
 
     async def add(self, namespace: str, path: str, content: str, **kwargs: Any) -> MemoryFile:

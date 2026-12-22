@@ -6,11 +6,13 @@ Appending never waits on embeddings. A step is stored with no embedding, and
 logged just before a crash are embedded on the next start.
 """
 
+import math
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import UUID
 
 from psycopg.rows import class_row
@@ -88,6 +90,33 @@ class Transcript:
         return "\n".join(lines)
 
 
+class NewStep(NamedTuple):
+    """A step to store with `EpisodeStore.log_episode`."""
+
+    role: Role | str
+    content: str
+    metadata: dict[str, Any] | None = None
+    at: datetime | None = None  # when it happened; None means now
+
+
+# What a Postgres text cannot hold: NUL (binary tool output) and lone surrogates
+# (an emoji cut in half by a JavaScript client).
+_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
+
+
+def storable(value: Any) -> Any:
+    """`value`, a text or a JSON value, with what Postgres cannot hold replaced."""
+    if isinstance(value, str):
+        return _UNSTORABLE.sub("\ufffd", value)
+    if isinstance(value, dict):
+        return {storable(k): storable(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [storable(v) for v in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    return value
+
+
 class EpisodeNotFound(LookupError):
     pass
 
@@ -126,8 +155,10 @@ class EpisodeStore:
         self.on_append = on_append
         self.redact_secrets = redact_secrets
 
-    def _clean(self, value: Any) -> Any:
-        """`value` (a text, or a JSON object of them) as it may be stored."""
+    def clean(self, value: Any) -> Any:
+        """`value` (a text, or a JSON object of them) as it is stored. A caller
+        that cuts long texts does this first: half a key is not recognised."""
+        value = storable(value)
         return SecretRedactor().json(value) if self.redact_secrets else value
 
     async def open_episode(
@@ -145,7 +176,7 @@ class EpisodeStore:
             await cur.execute(
                 f"INSERT INTO episodes (namespace, metadata, started_at) "
                 f"VALUES (%s, %s, coalesce(%s, now())) RETURNING {_EPISODE_COLS}",
-                (namespace, Jsonb(self._clean(metadata or {})), started_at),
+                (namespace, Jsonb(self.clean(metadata or {})), started_at),
             )
             episode = await cur.fetchone()
         assert episode is not None
@@ -160,7 +191,7 @@ class EpisodeStore:
     ) -> Step:
         """Store one step at the next `seq`. Safe to call concurrently on one episode."""
         role = Role(role)
-        content, metadata = self._clean(content), self._clean(metadata or {})
+        content, metadata = self.clean(content), self.clean(metadata or {})
         async with self.pool.connection() as conn, conn.transaction():
             # Locking the episode row serialises appends, so seq has no gaps or clashes.
             row = await (
@@ -199,36 +230,57 @@ class EpisodeStore:
     async def log_episode(
         self,
         namespace: str,
-        steps: Sequence[tuple[Role | str, str, dict[str, Any] | None]],
+        steps: Sequence[NewStep | tuple[Role | str, str, dict[str, Any] | None]],
         metadata: dict[str, Any] | None = None,
         *,
         summary: str | None = None,
+        dreamed: bool = False,
     ) -> Episode:
-        """Store a finished session in one transaction: the episode, its
-        `(role, content, metadata)` steps and its close. All or nothing, so a
-        caller that fails part-way (a hook that is killed) leaves no half
-        session behind and can simply log it again."""
+        """Store a finished session in one transaction: the episode, its steps
+        and its close. All or nothing, so a caller that fails part-way (a hook
+        that is killed) leaves no half session behind and can simply log it again.
+
+        The session starts and ends with its first and last dated step, or now
+        if none has a date: dreaming works out "yesterday" from its start.
+        `dreamed` marks it as such, so it can be searched but no dream reads it.
+        """
         _check_namespace(namespace)
-        rows = [
-            (Role(role), self._clean(content), self._clean(meta or {}))
-            for role, content, meta in steps
-        ]
+        rows = [NewStep(*step) for step in steps]
+        times = [step.at for step in rows if step.at is not None]
         async with self.pool.connection() as conn, conn.transaction():
             cur = conn.cursor(row_factory=class_row(Episode))
             await cur.execute(
-                f"INSERT INTO episodes (namespace, metadata, ended_at, summary) "
-                f"VALUES (%s, %s, now(), %s) RETURNING {_EPISODE_COLS}",
-                (namespace, Jsonb(self._clean(metadata or {})), self._clean(summary)),
+                f"INSERT INTO episodes "
+                f"(namespace, metadata, summary, started_at, ended_at, dreamed_at) "
+                f"VALUES (%s, %s, %s, coalesce(%s, now()), coalesce(%s, now()), "
+                f"CASE WHEN %s THEN now() END) RETURNING {_EPISODE_COLS}",
+                (
+                    namespace,
+                    Jsonb(self.clean(metadata or {})),
+                    self.clean(summary),
+                    min(times, default=None),
+                    max(times, default=None),
+                    dreamed,
+                ),
             )
             episode = await cur.fetchone()
             assert episode is not None
             async with conn.cursor() as steps_cur:
                 await steps_cur.executemany(
-                    "INSERT INTO steps (episode_id, namespace, seq, role, content, metadata) "
-                    "VALUES (%s, %s, %s, %s, %s, %s)",
+                    "INSERT INTO steps "
+                    "(episode_id, namespace, seq, role, content, metadata, created_at) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, coalesce(%s, now()))",
                     [
-                        (episode.id, namespace, seq, role.value, content, Jsonb(meta))
-                        for seq, (role, content, meta) in enumerate(rows)
+                        (
+                            episode.id,
+                            namespace,
+                            seq,
+                            Role(step.role).value,
+                            self.clean(step.content),
+                            Jsonb(self.clean(step.metadata or {})),
+                            step.at,
+                        )
+                        for seq, step in enumerate(rows)
                     ],
                 )
         if rows and self.on_append:
@@ -245,7 +297,7 @@ class EpisodeStore:
                 WHERE id = %s AND ended_at IS NULL
                 RETURNING {_EPISODE_COLS}
                 """,
-                (self._clean(summary), episode_id),
+                (self.clean(summary), episode_id),
             )
             episode = await cur.fetchone()
         return episode or await self.get_episode(episode_id)

@@ -1,6 +1,7 @@
 """Command-line entry point:
 
-remfold init | mcp | hook | dream | worker | inspect | rollback | forget | export
+remfold init | setup | doctor | mcp | hook | backfill | dream | review | worker | inspect |
+rollback | forget | export
 """
 
 import argparse
@@ -22,6 +23,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     init.set_defaults(func=_cmd_init)
 
+    setup = sub.add_parser("setup", help="connect Remfold to Claude Code: MCP server and hooks")
+    setup.add_argument("client", choices=("claude-code",))
+    setup.add_argument(
+        "--scope",
+        choices=("user", "local"),
+        default="user",
+        help="all your projects (the default), or only the current folder",
+    )
+    setup.add_argument(
+        "--namespace", type=_given, help="whose memory; the default is the one in the settings"
+    )
+    setup.add_argument("--dry-run", action="store_true", help="only show what would change")
+    setup.add_argument("--remove", action="store_true", help="disconnect; the memory is kept")
+    setup.set_defaults(func=_cmd_setup)
+
+    doctor = sub.add_parser("doctor", help="check the database, the models and Claude Code")
+    _ns_arg(doctor)
+    doctor.add_argument("--no-models", action="store_true", help="don't call the models")
+    doctor.set_defaults(func=_cmd_doctor)
+
     mcp = sub.add_parser("mcp", help="run the MCP server")
     mcp.add_argument("--transport", choices=("stdio", "http"), default="stdio")
     mcp.add_argument("--host", default="127.0.0.1", help="for --transport http")
@@ -33,6 +54,27 @@ def build_parser() -> argparse.ArgumentParser:
     hook.add_argument("event", choices=("session-start", "session-end"))
     hook.add_argument("--namespace", help="whose memory; overrides REMFOLD_NAMESPACE")
     hook.set_defaults(func=_cmd_hook)
+
+    backfill = sub.add_parser("backfill", help="log the Claude Code sessions from before Remfold")
+    _ns_arg(backfill)
+    backfill.add_argument(
+        "--path", type=_given, metavar="DIR", help="the transcripts (default: ~/.claude/projects)"
+    )
+    backfill.add_argument(
+        "--project", type=_given, metavar="DIR", help="only sessions run in this folder"
+    )
+    backfill.add_argument(
+        "--since", type=_given, metavar="YYYY-MM-DD", help="only sessions active since then"
+    )
+    backfill.add_argument(
+        "--dream-old",
+        action="store_true",
+        help="also dream sessions older than those already dreamed",
+    )
+    backfill.add_argument(
+        "--yes", action="store_true", help="log them; without it, only show what would be logged"
+    )
+    backfill.set_defaults(func=_cmd_backfill)
 
     dream = sub.add_parser("dream", help="dream now: fold new sessions into memory")
     _ns_arg(dream)
@@ -51,7 +93,27 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="skip the consolidate pass",
     )
+    dream.add_argument(
+        "--review",
+        action=argparse.BooleanOptionalAction,
+        help="only propose the changes, for `remfold review`; overrides REMFOLD_DREAM_REVIEW",
+    )
     dream.set_defaults(func=_cmd_dream)
+
+    review = sub.add_parser("review", help="show the dream waiting for approval, or settle it")
+    _ns_arg(review)
+    settle = review.add_mutually_exclusive_group()
+    settle.add_argument("--approve", action="store_true", help="write its changes to memory")
+    settle.add_argument("--discard", action="store_true", help="drop its changes")
+    review.add_argument(
+        "--dream", metavar="ID", help="only if this is the dream that waits, not a later one"
+    )
+    review.add_argument(
+        "--redream",
+        action="store_true",
+        help="with --discard: let the next dream take its sessions again",
+    )
+    review.set_defaults(func=_cmd_review)
 
     worker = sub.add_parser("worker", help="dream on a schedule (and close idle sessions)")
     worker.add_argument(
@@ -101,14 +163,54 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _given(value: str) -> str:
+    """An option's value. Empty is a mistake, most likely a variable that is not
+    set: `forget --all --namespace "$USR"` must not take the default one."""
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must not be empty")
+    return value
+
+
 def _ns_arg(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--namespace", help="whose memory; overrides REMFOLD_NAMESPACE")
+    parser.add_argument(
+        "--namespace", type=_given, help="whose memory; overrides REMFOLD_NAMESPACE"
+    )
 
 
 def _namespace(args: argparse.Namespace) -> str:
     from remfold.config import get_settings
 
     return args.namespace or get_settings().namespace
+
+
+def _cmd_setup(args: argparse.Namespace) -> int:
+    import psycopg
+
+    from remfold.core.migrate import MigrationError
+    from remfold.setup_claude import SetupError, remove, setup
+
+    run = remove if args.remove else setup
+    try:
+        run(args.scope, namespace=args.namespace, dry_run=args.dry_run)
+    except psycopg.OperationalError as exc:
+        return _fail("setup", f"cannot connect to the database, nothing was changed: {exc}")
+    except psycopg.Error as exc:
+        return _fail("setup", f"cannot create the tables, nothing else was changed: {exc}")
+    except (SetupError, MigrationError, ValueError, OSError) as exc:
+        return _fail("setup", exc)
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    import asyncio
+
+    from remfold.doctor import run_checks
+
+    try:
+        namespace = _namespace(args)
+    except ValueError as exc:
+        return _fail("doctor", f"invalid settings: {exc}")
+    return asyncio.run(run_checks(namespace, models=not args.no_models))
 
 
 def _cmd_mcp(args: argparse.Namespace) -> int:
@@ -148,6 +250,7 @@ def _run(command: str, coro) -> int:  # noqa: ANN001
     from remfold.core.episodes import EpisodeNotFound
     from remfold.core.files import MemoryFileError
     from remfold.core.migrate import MigrationError
+    from remfold.dream.review import NoProposal, StaleProposal
     from remfold.dream.rollback import RollbackConflict
     from remfold.dream.runs import DreamRunNotFound
     from remfold.export import ExportError
@@ -162,6 +265,8 @@ def _run(command: str, coro) -> int:  # noqa: ANN001
         DreamRunNotFound,
         EpisodeNotFound,
         RollbackConflict,
+        NoProposal,
+        StaleProposal,
         ExportError,
         MemoryFileError,
         MigrationError,
@@ -181,8 +286,43 @@ def _uuid(value: str, what: str = "dream"):  # noqa: ANN202
         raise ValueError(f"not a {what} ID: {value!r}") from None
 
 
+def _cmd_backfill(args: argparse.Namespace) -> int:
+    from datetime import datetime
+    from pathlib import Path
+
+    from remfold.backfill import backfill, claude_projects_dir, report_text
+
+    folder = Path(args.path).expanduser() if args.path else claude_projects_dir()
+
+    async def go() -> int:
+        try:
+            since = datetime.fromisoformat(args.since).astimezone() if args.since else None
+        except ValueError:
+            raise ValueError(f"--since is not a date: {args.since!r}") from None
+        memory = await _connect(run_worker=args.yes, init_schema=args.yes)
+        try:
+            report = await backfill(
+                memory,
+                _namespace(args),
+                folder,
+                project=Path(args.project) if args.project else None,
+                since=since,
+                dream_old=args.dream_old,
+                dry_run=not args.yes,
+            )
+            print(report_text(report))
+            if args.yes and report.sessions and not await memory.flush(max_wait=120):
+                print("Search finds them by keyword now, and by meaning once they are embedded.")
+            return 1 if report.failed else 0
+        finally:
+            await memory.close()
+
+    return _run("backfill", go())
+
+
 def _cmd_dream(args: argparse.Namespace) -> int:
     async def go() -> int:
+        from remfold.dream.review import changes_text, next_steps
         from remfold.inspect import report_summary
 
         memory = await _connect(run_worker=True)
@@ -194,8 +334,10 @@ def _cmd_dream(args: argparse.Namespace) -> int:
                 print("No namespace has sessions waiting for a dream.")
             failed = False
             for ns in namespaces:
-                report = await memory.dream(ns, consolidate=args.consolidate)
+                report = await memory.dream(ns, consolidate=args.consolidate, review=args.review)
                 print(report_summary(report))
+                if report.run and report.run.status == "proposed":
+                    print(f"\n{changes_text(report.changes)}\n\n{next_steps(report.run)}")
                 failed |= bool(report.run and report.run.status == "failed")
             await memory.flush(max_wait=120)  # embed the new memory lines before exiting
             return 1 if failed else 0
@@ -203,6 +345,37 @@ def _cmd_dream(args: argparse.Namespace) -> int:
             await memory.close()
 
     return _run("dream", go())
+
+
+def _cmd_review(args: argparse.Namespace) -> int:
+    if args.redream and not args.discard:
+        return _fail("review", "--redream goes with --discard")
+
+    async def go() -> int:
+        from remfold.dream.review import ns_option, review_text
+
+        ns = _namespace(args)
+        dream = _uuid(args.dream) if args.dream else None
+        memory = await _connect(run_worker=args.approve)
+        try:
+            if args.approve:
+                run = await memory.approve_dream(ns, dream)
+                print(f"Approved dream {run.id}: {len(run.ops_applied)} operation(s) applied.")
+                print(f"To undo it: remfold rollback {ns_option(ns)} --dream {run.id}")
+                await memory.flush(max_wait=120)
+            elif args.discard:
+                run = await memory.discard_dream(ns, dream, redream=args.redream)
+                then = "will be dreamed again" if args.redream else "count as dreamed"
+                print(f"Discarded dream {run.id}. Its {len(run.episodes_in)} session(s) {then}.")
+            elif found := await memory.review(ns):
+                print(review_text(found))
+            else:
+                print(f"No dream is waiting for review in namespace {ns}.")
+            return 0
+        finally:
+            await memory.close()
+
+    return _run("review", go())
 
 
 def _cmd_worker(args: argparse.Namespace) -> int:
@@ -386,18 +559,23 @@ def _cmd_init(args: argparse.Namespace) -> int:
     import psycopg
 
     from remfold.config import get_settings
+    from remfold.core.db import database_name
     from remfold.core.migrate import MigrationError, migrate
 
     settings = get_settings()
     url = args.database_url or settings.database_url
     dim = args.embedding_dim or settings.embedding_dim
     try:
+        database_name(url)  # is it valid?
         applied = migrate(url, dim)
-    except MigrationError as exc:
+    except (MigrationError, ValueError) as exc:
         print(f"remfold init: {exc}", file=sys.stderr)
         return 1
     except psycopg.OperationalError as exc:
         print(f"remfold init: cannot connect to the database: {exc}", file=sys.stderr)
+        return 1
+    except psycopg.Error as exc:  # no right to create tables, or no pgvector
+        print(f"remfold init: cannot create the tables: {exc}", file=sys.stderr)
         return 1
     if sys.stdout.isatty():
         print_banner(sys.stdout)

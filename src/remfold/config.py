@@ -1,4 +1,8 @@
-"""Runtime settings, read from REMFOLD_* environment variables or a .env file.
+"""Runtime settings, read from REMFOLD_* environment variables, a .env file in
+the current folder, or the user's own ~/.config/remfold/.env, in that order.
+
+The last one is for Claude Code's hooks and MCP server, which are started from
+whatever project it is in. `remfold setup claude-code` writes it.
 
 Defaults run everything locally through Ollama. Any LiteLLM model name works
 instead, for example `openai/gpt-4o-mini` with `embedding_dim=1536`.
@@ -20,6 +24,31 @@ def default_cache_dir() -> Path:
     """
     base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
     return Path(base) / "remfold"
+
+
+def user_env_file() -> Path:
+    """The per-user settings file ($XDG_CONFIG_HOME/remfold/.env, else under ~/.config)."""
+    base = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+    return Path(base) / "remfold" / ".env"
+
+
+def readable(path: Path) -> bool:
+    """Whether `path` is a file this user may read. Never raises: a service may
+    run with a home folder it can't enter, or none."""
+    try:
+        return path.is_file() and os.access(path, os.R_OK)
+    except OSError:
+        return False
+
+
+def env_files() -> list[Path]:
+    """The settings files, the one that wins last. The user's own is left out
+    if it can't be read, since every command looks for it."""
+    try:
+        user = [user_env_file()]
+    except RuntimeError:  # no home folder
+        user = []
+    return [*filter(readable, user), Path(".env")]
 
 
 class Settings(BaseSettings):
@@ -95,6 +124,10 @@ class Settings(BaseSettings):
     """The worker closes sessions with no new step for this long (an agent that
     crashed or never ended its session), so they can be dreamed."""
 
+    dream_review: bool = False
+    """Dreams, the worker's too, only propose their changes; `remfold review`
+    shows them, to approve or discard. No other dream runs in the meantime."""
+
     dream_max_input_chars: int = Field(default=30_000, ge=2_000)
     """Most characters of session transcript sent to the dream model in one
     call; more sessions are dreamed in several calls. Keep it well inside the
@@ -132,5 +165,7 @@ def export_api_keys(env_file: str | Path = ".env") -> list[str]:
 
 @lru_cache
 def get_settings() -> Settings:
-    export_api_keys()
-    return Settings()
+    files = env_files()
+    for file in reversed(files):  # a key that is already set wins
+        export_api_keys(file)
+    return Settings(_env_file=files)

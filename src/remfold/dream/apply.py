@@ -289,9 +289,11 @@ async def apply_ops(
     batch: FileBatch | None = None,
     stage: str = "apply",
     seen: Sequence[MemoryFile] | None = None,
+    numbers: Sequence[int] | None = None,
 ) -> ApplyResult:
     """Apply `ops` for a dream run. Pass `batch` to share the caller's transaction.
-    `stage` labels the operations in the run's log ('apply', 'consolidate').
+    `stage` labels the operations in the run's log ('apply', 'consolidate'), and
+    `numbers` gives each its number there, if not its place in `ops`.
 
     `seen` is the files whose text the model was shown. When given, only those
     may be deleted whole, and only if they have not changed since."""
@@ -306,6 +308,7 @@ async def apply_ops(
                 batch=own,
                 stage=stage,
                 seen=seen,
+                numbers=numbers,
             )
     if batch.namespace != namespace:
         raise ValueError("the batch belongs to another namespace")
@@ -313,12 +316,12 @@ async def apply_ops(
 
     unseen: frozenset[str] = frozenset()
     if seen is not None:
-        known = {(f.id, f.version) for f in seen}
+        known = {(f.path, f.content) for f in seen}
         live = await batch.list_files()
-        unseen = frozenset(f.path for f in live if (f.id, f.version) not in known)
+        unseen = frozenset(f.path for f in live if (f.path, f.content) not in known)
     applier = _Applier(batch, dream_run_id, unseen)
     outcomes: list[OpOutcome] = []
-    for index, op in enumerate(ops):
+    for index, op in zip(numbers or range(len(ops)), ops, strict=True):
         try:
             async with batch.conn.transaction():  # a savepoint per operation
                 written = await applier.run(op)
