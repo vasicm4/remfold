@@ -381,6 +381,15 @@ Known and left for later:
     - The printed commands left out the namespace, and could settle a later dream than the one shown. They name both now (`--dream ID`).
     - Line breaks in a reason and escape sequences in memory could fake or hide part of the review, and a U+2028 swapped for a line break showed no diff. `review` and `inspect` now escape what is not printable.
     - Operations kept other numbers than in a direct dream; a dream whose changes cancel out claimed to have applied them; a forgotten session's text stayed in the rejected operations.
+  - **Setup and doctor:**
+    - Setup replaced any hook that mentioned `remfold` and `session-end`, with whatever else was in its command. It now reads the command as a shell would, and replaces only a plain call of Remfold.
+    - The second run overwrote the only copy of the original settings. A backup is never overwritten now.
+    - A failed or hanging `claude mcp add` left no server, and printed the values of its variables. The old server is put back, or saved to a file if that fails too, and no value is printed.
+    - The server and hooks could end up on different memories. The server's own settings now hold for both, and for the tables; where that can't be, setup refuses. `doctor` compares them.
+    - A home folder that can't be read broke every command and the SDK.
+    - Also: `${…}` in a password, `--scope local` below the root of a repository, changes made to the settings meanwhile, folders without write access found out too late, tracebacks (some with the password in it), namespaces that start with a dash.
+    - `doctor` crashed on most odd files and damaged databases, passed hooks that were turned off, and failed ones that use `$HOME` or `~`.
+  - Not changed: both scopes at once run both hooks; setup only points it out. An HTTP server is left alone, since setup can't know whose memory it serves.
 
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 

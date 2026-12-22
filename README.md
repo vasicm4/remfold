@@ -183,7 +183,8 @@ remfold doctor                          # checks the database, the models, the s
 Without an install, `uvx remfold setup claude-code` works too. Setup creates the tables, adds the
 MCP server, and adds two hooks to `~/.claude/settings.json`, keeping everything else in it and a
 backup. It can be run again, for example after moving the clone. `--namespace` picks whose memory
-to use, `--scope local` connects only the current folder, and `--remove` disconnects again.
+to use, `--scope local` connects only the current folder, and `--remove` disconnects again. A hook
+of yours that does more than call Remfold is left as it is.
 
 Claude Code starts the hooks from whatever project you are in, where Remfold's own `.env` is not
 found. So setup also saves the settings that are not defaults (never API keys) in

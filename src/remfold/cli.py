@@ -194,6 +194,8 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         run(args.scope, namespace=args.namespace, dry_run=args.dry_run)
     except psycopg.OperationalError as exc:
         return _fail("setup", f"cannot connect to the database, nothing was changed: {exc}")
+    except psycopg.Error as exc:
+        return _fail("setup", f"cannot create the tables, nothing else was changed: {exc}")
     except (SetupError, MigrationError, ValueError, OSError) as exc:
         return _fail("setup", exc)
     return 0
@@ -557,18 +559,23 @@ def _cmd_init(args: argparse.Namespace) -> int:
     import psycopg
 
     from remfold.config import get_settings
+    from remfold.core.db import database_name
     from remfold.core.migrate import MigrationError, migrate
 
     settings = get_settings()
     url = args.database_url or settings.database_url
     dim = args.embedding_dim or settings.embedding_dim
     try:
+        database_name(url)  # is it valid?
         applied = migrate(url, dim)
-    except MigrationError as exc:
+    except (MigrationError, ValueError) as exc:
         print(f"remfold init: {exc}", file=sys.stderr)
         return 1
     except psycopg.OperationalError as exc:
         print(f"remfold init: cannot connect to the database: {exc}", file=sys.stderr)
+        return 1
+    except psycopg.Error as exc:  # no right to create tables, or no pgvector
+        print(f"remfold init: cannot create the tables: {exc}", file=sys.stderr)
         return 1
     if sys.stdout.isatty():
         print_banner(sys.stdout)
