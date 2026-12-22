@@ -247,10 +247,9 @@ async def test_a_failed_session_end_hook_loses_no_lines(
     ]
     payload = {"session_id": "s1"}
 
-    # Fail in the middle of storing the steps: Postgres refuses a NUL character
-    # when it is not replaced first.
-    monkeypatch.setattr(claude_hooks, "cap_step", lambda text: text)
-    with pytest.raises(psycopg.DataError):
+    # Fail in the middle of storing the steps.
+    monkeypatch.setattr(claude_hooks, "cap_step", lambda s: object() if "3" in s else s)
+    with pytest.raises(psycopg.ProgrammingError):
         await claude_hooks.session_end(REVIEW_NS, payload, lines)
     async with pool.connection() as conn:
         row = await (await conn.execute("SELECT count(*) FROM episodes")).fetchone()

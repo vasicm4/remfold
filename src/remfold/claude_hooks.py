@@ -12,17 +12,18 @@ A resumed session ends again later with a longer transcript. Each episode
 records how many transcript lines it covers, so only new lines are logged.
 """
 
+import hashlib
 import json
 import logging
 import os
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from remfold.core.episodes import NewStep, Role
+from remfold.core.episodes import NewStep, Role, storable
 from remfold.plugins import cap_step
 
 if TYPE_CHECKING:
@@ -51,7 +52,21 @@ def _time_of(record: dict[str, Any]) -> datetime | None:
         at = datetime.fromisoformat(record["timestamp"])
     except (KeyError, TypeError, ValueError):
         return None
-    return at if at.tzinfo else at.replace(tzinfo=UTC)
+    at = at if at.tzinfo else at.replace(tzinfo=UTC)
+    # A clock that was wrong: one date in the future would make every later
+    # session look old to `remfold backfill`.
+    return at if at.year >= 2000 and at <= datetime.now(UTC) + timedelta(minutes=5) else None
+
+
+def with_dates(steps: list[TranscriptStep], fallback: datetime | None) -> list[TranscriptStep]:
+    """`steps` where one without a date gets that of the step before it, the
+    first ones that of the first with a date, and `fallback` if none has any."""
+    at = next((s.at for s in steps if s.at), fallback)
+    dated = []
+    for step in steps:
+        at = step.at or at
+        dated.append(replace(step, at=at))
+    return dated
 
 
 def _text_of(content: Any) -> str:
@@ -79,21 +94,24 @@ def parse_transcript(lines: Iterable[str]) -> list[TranscriptStep]:
     steps: list[TranscriptStep] = []
     for line in lines:
         try:
-            record = json.loads(line)
-        except ValueError:
+            steps += _steps_of(json.loads(line))
+        except (ValueError, RecursionError):  # not JSON, or nested without end
             continue
-        if not isinstance(record, dict) or record.get("type") not in ("user", "assistant"):
-            continue
-        if record.get("isSidechain") or record.get("isMeta"):
-            continue
-        message = record.get("message")
-        if not isinstance(message, dict):
-            continue
-        content = message.get("content")
-        found = _user_steps(content) if record["type"] == "user" else _assistant_steps(content)
-        at = _time_of(record)
-        steps.extend(replace(step, at=at) for step in found)
     return [s for s in steps if s.content.strip()]
+
+
+def _steps_of(record: Any) -> list[TranscriptStep]:
+    if not isinstance(record, dict) or record.get("type") not in ("user", "assistant"):
+        return []
+    if record.get("isSidechain") or record.get("isMeta"):
+        return []
+    message = record.get("message")
+    if not isinstance(message, dict):
+        return []
+    content = message.get("content")
+    found = _user_steps(content) if record["type"] == "user" else _assistant_steps(content)
+    at = _time_of(record)
+    return [replace(step, at=at) for step in found]
 
 
 def _user_steps(content: Any) -> list[TranscriptStep]:
@@ -172,8 +190,16 @@ def read_lines(transcript: Path) -> list[str]:
     text = transcript.read_text(encoding="utf-8", errors="replace")
     # Not splitlines(): it also splits at U+2028, U+0085 and others, which JSON
     # may hold unescaped inside a string.
-    lines = text.split("\n")
-    return lines[:-1] if lines[-1] == "" else lines
+    *lines, last = text.split("\n")
+    if last:  # no line break: written only in part, or the file just ends so
+        try:
+            json.loads(last)
+        except ValueError:
+            return lines  # it counts as a new line once it is whole
+        except RecursionError:
+            pass
+        lines.append(last)
+    return lines
 
 
 async def session_end(namespace: str, payload: dict[str, Any], lines: list[str]) -> int:
@@ -191,21 +217,52 @@ async def session_end(namespace: str, payload: dict[str, Any], lines: list[str])
         await memory.close()
 
 
-async def logged_lines(conn: "AsyncConnection", namespace: str) -> dict[str, int]:
-    """How many transcript lines of each Claude Code session are logged already."""
+class TranscriptRewritten(ValueError):
+    """The lines logged earlier are no longer in the transcript."""
+
+    def __init__(self) -> None:
+        super().__init__("rewritten since it was logged, so what is new in it can't be told")
+
+
+@dataclass(frozen=True)
+class Logged:
+    """What is logged of a session: so many lines, of which the last had this hash."""
+
+    lines: int = 0
+    mark: str | None = None
+
+    def start(self, lines: list[str]) -> int:
+        """Where in the transcript the lines that are not logged yet begin."""
+        if self.mark is None:  # nothing, or logged before there were marks
+            return self.lines
+        if len(lines) >= self.lines and _mark(lines[self.lines - 1]) == self.mark:
+            return self.lines
+        for number in range(len(lines), 0, -1):  # earlier lines were taken out
+            if _mark(lines[number - 1]) == self.mark:
+                return number
+        raise TranscriptRewritten
+
+
+def _mark(line: str) -> str:
+    return hashlib.sha256(line.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+async def logged_lines(conn: "AsyncConnection", namespace: str) -> dict[str, Logged]:
+    """What is logged already of each Claude Code session."""
     rows = await (
         await conn.execute(
             """
-            SELECT metadata->>'claude_session_id', max((metadata->>'transcript_lines')::int)
+            SELECT DISTINCT ON (metadata->>'claude_session_id') metadata->>'claude_session_id',
+                   (metadata->>'transcript_lines')::int, metadata->>'transcript_mark'
             FROM episodes
             WHERE namespace = %s AND metadata->>'source' = %s
               AND metadata ? 'claude_session_id' AND metadata ? 'transcript_lines'
-            GROUP BY 1
+            ORDER BY 1, (metadata->>'logged_at') DESC NULLS LAST, 2 DESC
             """,
             (namespace, SOURCE),
         )
     ).fetchall()
-    return dict(rows)
+    return {session: Logged(lines, mark) for session, lines, mark in rows}
 
 
 async def log_transcript(
@@ -216,9 +273,12 @@ async def log_transcript(
     metadata: dict[str, Any],
     *,
     dreamed: bool = False,
+    undated: datetime | None = None,
 ) -> int:
     """Log the lines of a session's transcript that are not logged yet, as one
-    closed episode. Returns the number of steps logged."""
+    closed episode. Returns the number of steps logged. `undated` is the date
+    of a session that has none; without it, that is now."""
+    session_id = storable(session_id)
     async with memory.pool.connection() as conn, conn.transaction():
         # Held until the episode is stored: the hook and a backfill may get to
         # the same session at once, and both would find its lines not logged.
@@ -226,8 +286,8 @@ async def log_transcript(
             "SELECT pg_advisory_xact_lock(hashtextextended('remfold.transcript:' || %s, 0))",
             (f"{namespace}:{session_id}",),
         )
-        start = (await logged_lines(conn, namespace)).get(session_id, 0)
-        steps = parse_transcript(lines[start:])
+        start = (await logged_lines(conn, namespace)).get(session_id, Logged()).start(lines)
+        steps = with_dates(parse_transcript(lines[start:]), undated)
         if not steps:
             return 0
         # One transaction: `transcript_lines` is only recorded together with
@@ -235,12 +295,17 @@ async def log_transcript(
         # next session end logs the same lines again.
         await memory.episodes.log_episode(
             namespace,
-            [NewStep(step.role, cap_step(step.content), step.metadata, step.at) for step in steps],
+            [
+                NewStep(s.role, cap_step(memory.episodes.clean(s.content)), s.metadata, s.at)
+                for s in steps
+            ],
             {
                 "source": SOURCE,
                 "claude_session_id": session_id,
                 "transcript_from": start,
                 "transcript_lines": len(lines),
+                "transcript_mark": _mark(lines[-1]),
+                "logged_at": datetime.now(UTC).isoformat(),
                 **metadata,
             },
             dreamed=dreamed,

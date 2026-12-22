@@ -14,13 +14,12 @@ break the agent, unless `strict=True`.
 import asyncio
 import json
 import logging
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from remfold.core.episodes import Episode, EpisodeClosed, EpisodeStore, Role
+from remfold.core.episodes import Episode, EpisodeClosed, EpisodeStore, Role, storable
 from remfold.core.files import FileStore
 
 log = logging.getLogger("remfold.plugins")
@@ -88,14 +87,11 @@ async def build_memory_prompt(
 
 
 MAX_STEP_CHARS = 100_000
-_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
 
 
 def cap_step(content: str, limit: int = MAX_STEP_CHARS) -> str:
-    """Cut a step's text to `limit` characters, saying how much was left out.
-    Characters Postgres text cannot hold become U+FFFD: NUL (binary tool
-    output) and lone surrogates (an emoji cut in half by a JavaScript client)."""
-    content = _UNSTORABLE.sub("\ufffd", content)
+    """Cut a step's text to `limit` characters, saying how much was left out."""
+    content = storable(content)
     if len(content) <= limit:
         return content
     return content[:limit] + f"\n[... {len(content) - limit} more characters not logged]"
@@ -183,7 +179,7 @@ class MemoryPlugin:
         """Log one step. Blank content is skipped; very long content is cut."""
         if not content or not content.strip():
             return
-        content = cap_step(content, self.max_step_chars)
+        content = cap_step(self.episodes.clean(content), self.max_step_chars)
         try:
             role = Role(role)
             episode_id = await self._ensure_episode()

@@ -6,6 +6,8 @@ Appending never waits on embeddings. A step is stored with no embedding, and
 logged just before a crash are embedded on the next start.
 """
 
+import math
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -97,6 +99,24 @@ class NewStep(NamedTuple):
     at: datetime | None = None  # when it happened; None means now
 
 
+# What a Postgres text cannot hold: NUL (binary tool output) and lone surrogates
+# (an emoji cut in half by a JavaScript client).
+_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
+
+
+def storable(value: Any) -> Any:
+    """`value`, a text or a JSON value, with what Postgres cannot hold replaced."""
+    if isinstance(value, str):
+        return _UNSTORABLE.sub("\ufffd", value)
+    if isinstance(value, dict):
+        return {storable(k): storable(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [storable(v) for v in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    return value
+
+
 class EpisodeNotFound(LookupError):
     pass
 
@@ -135,8 +155,10 @@ class EpisodeStore:
         self.on_append = on_append
         self.redact_secrets = redact_secrets
 
-    def _clean(self, value: Any) -> Any:
-        """`value` (a text, or a JSON object of them) as it may be stored."""
+    def clean(self, value: Any) -> Any:
+        """`value` (a text, or a JSON object of them) as it is stored. A caller
+        that cuts long texts does this first: half a key is not recognised."""
+        value = storable(value)
         return SecretRedactor().json(value) if self.redact_secrets else value
 
     async def open_episode(
@@ -154,7 +176,7 @@ class EpisodeStore:
             await cur.execute(
                 f"INSERT INTO episodes (namespace, metadata, started_at) "
                 f"VALUES (%s, %s, coalesce(%s, now())) RETURNING {_EPISODE_COLS}",
-                (namespace, Jsonb(self._clean(metadata or {})), started_at),
+                (namespace, Jsonb(self.clean(metadata or {})), started_at),
             )
             episode = await cur.fetchone()
         assert episode is not None
@@ -169,7 +191,7 @@ class EpisodeStore:
     ) -> Step:
         """Store one step at the next `seq`. Safe to call concurrently on one episode."""
         role = Role(role)
-        content, metadata = self._clean(content), self._clean(metadata or {})
+        content, metadata = self.clean(content), self.clean(metadata or {})
         async with self.pool.connection() as conn, conn.transaction():
             # Locking the episode row serialises appends, so seq has no gaps or clashes.
             row = await (
@@ -234,8 +256,8 @@ class EpisodeStore:
                 f"CASE WHEN %s THEN now() END) RETURNING {_EPISODE_COLS}",
                 (
                     namespace,
-                    Jsonb(self._clean(metadata or {})),
-                    self._clean(summary),
+                    Jsonb(self.clean(metadata or {})),
+                    self.clean(summary),
                     min(times, default=None),
                     max(times, default=None),
                     dreamed,
@@ -254,8 +276,8 @@ class EpisodeStore:
                             namespace,
                             seq,
                             Role(step.role).value,
-                            self._clean(step.content),
-                            Jsonb(self._clean(step.metadata or {})),
+                            self.clean(step.content),
+                            Jsonb(self.clean(step.metadata or {})),
                             step.at,
                         )
                         for seq, step in enumerate(rows)
@@ -275,7 +297,7 @@ class EpisodeStore:
                 WHERE id = %s AND ended_at IS NULL
                 RETURNING {_EPISODE_COLS}
                 """,
-                (self._clean(summary), episode_id),
+                (self.clean(summary), episode_id),
             )
             episode = await cur.fetchone()
         return episode or await self.get_episode(episode_id)

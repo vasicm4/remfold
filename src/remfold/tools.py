@@ -10,6 +10,7 @@ into an error result instead of an exception, so the agent can retry.
 """
 
 from dataclasses import dataclass
+from datetime import UTC
 from typing import Any, Literal
 from uuid import UUID
 
@@ -189,7 +190,7 @@ def format_hits(query: str, hits: list[ChunkHit | StepHit]) -> str:
             )
             lines.append(f"{n}. [file {where}] {_one_line(hit.text)}")
         else:
-            when = hit.created_at.date().isoformat()
+            when = hit.created_at.astimezone(UTC).date().isoformat()
             lines.append(
                 f"{n}. [session {hit.episode_id}, step {hit.seq}, {hit.role.value}, {when}] "
                 f"{_one_line(hit.content)}"

@@ -363,6 +363,34 @@ Known and left for later:
     - The normal path and the prompts are unchanged, so the benchmark results stand.
   - Not done: approving only some of the changes.
 
+- [x] **T37 Fix the bugs from the hunt over T33–T36:** one tester per feature, told to break it · ← T33–T36
+  - Done when every confirmed bug has a fix and a test, or a line here saying why not
+  - **Secrets:**
+    - Missed: the second secret of a query string or connection string (and `forget --secrets` then never found it), a quote inside a quoted secret, values starting with `$`, `*` or `%`, quoted `--password`, `environ["X"] =`, type annotations, `name:`/`value:` pairs, private keys behind a comment or grep prefix, metadata like `{"password": …}`, a key cut in half by the length limit.
+    - Masked by mistake: any quoted `token` or `*_KEY` (every word of a logprobs dump), paths, `reply.token`. On 4,000 files of installed packages, matches fell from 2,085 to 398.
+    - `forget` left a secret in a waiting dream when an edit named it without its setting, or joined it to text in the file. Such a dream is now discarded.
+    - Metadata with keys that are not text crashed logging.
+  - **Backfill:**
+    - An old session could replace newer facts when the last dream had failed after writing, was interrupted, waited for review or was still running. All but undone and discarded dreams count now, and a backfill holds the dream lock.
+    - One bad file (JSON nested thousands deep, a name that is not UTF-8) stopped the whole run.
+    - A step without a date was dated today. It takes its neighbour's date now, or the file's. A date in the future counts as none; one such session made every later backfill search-only.
+    - A rewritten transcript lost its new lines silently. Each logged session now keeps a hash of its last line, to go on from there or to say that it can't tell.
+    - Also: the same session in two folders, symlinked projects, unreadable folders, counts taken before the file grew, search showing dates in the server's time zone.
+    - An option given an empty value was ignored in every command, so `forget --all --namespace "$UNSET"` meant the default namespace.
+  - **Dream review:**
+    - The printed commands left out the namespace, and could settle a later dream than the one shown. They name both now (`--dream ID`).
+    - Line breaks in a reason and escape sequences in memory could fake or hide part of the review, and a U+2028 swapped for a line break showed no diff. `review` and `inspect` now escape what is not printable.
+    - Operations kept other numbers than in a direct dream; a dream whose changes cancel out claimed to have applied them; a forgotten session's text stayed in the rejected operations.
+  - **Setup and doctor:**
+    - Setup replaced any hook that mentioned `remfold` and `session-end`, with whatever else was in its command. It now reads the command as a shell would, and replaces only a plain call of Remfold.
+    - The second run overwrote the only copy of the original settings. A backup is never overwritten now.
+    - A failed or hanging `claude mcp add` left no server, and printed the values of its variables. The old server is put back, or saved to a file if that fails too, and no value is printed.
+    - The server and hooks could end up on different memories. The server's own settings now hold for both, and for the tables; where that can't be, setup refuses. `doctor` compares them.
+    - A home folder that can't be read broke every command and the SDK.
+    - Also: `${…}` in a password, `--scope local` below the root of a repository, changes made to the settings meanwhile, folders without write access found out too late, tracebacks (some with the password in it), namespaces that start with a dash.
+    - `doctor` crashed on most odd files and damaged databases, passed hooks that were turned off, and failed ones that use `$HOME` or `~`.
+  - Not changed: both scopes at once run both hooks; setup only points it out. An HTTP server is left alone, since setup can't know whose memory it serves.
+
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 
 ## Gaps found in the original plan

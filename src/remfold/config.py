@@ -32,9 +32,23 @@ def user_env_file() -> Path:
     return Path(base) / "remfold" / ".env"
 
 
-def env_files() -> tuple[Path, Path]:
-    """The settings files, the one that wins last."""
-    return user_env_file(), Path(".env")
+def readable(path: Path) -> bool:
+    """Whether `path` is a file this user may read. Never raises: a service may
+    run with a home folder it can't enter, or none."""
+    try:
+        return path.is_file() and os.access(path, os.R_OK)
+    except OSError:
+        return False
+
+
+def env_files() -> list[Path]:
+    """The settings files, the one that wins last. The user's own is left out
+    if it can't be read, since every command looks for it."""
+    try:
+        user = [user_env_file()]
+    except RuntimeError:  # no home folder
+        user = []
+    return [*filter(readable, user), Path(".env")]
 
 
 class Settings(BaseSettings):

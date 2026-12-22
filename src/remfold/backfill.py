@@ -11,14 +11,24 @@ import json
 import os
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import psycopg
 
-from remfold.claude_hooks import log_transcript, logged_lines, parse_transcript, read_lines
+from remfold.claude_hooks import (
+    Logged,
+    TranscriptRewritten,
+    log_transcript,
+    logged_lines,
+    parse_transcript,
+    read_lines,
+    with_dates,
+)
+from remfold.core.episodes import storable
+from remfold.dream.pipeline import dream_lock
 
 if TYPE_CHECKING:
     from remfold.sdk.client import Remfold
@@ -35,8 +45,9 @@ class Session:
     path: Path
     id: str
     steps: int
-    first: datetime | None
-    last: datetime | None
+    first: datetime
+    last: datetime
+    written: datetime  # when the file was last changed
     cwd: str | None
     search_only: bool = False
 
@@ -63,64 +74,101 @@ def _cwd(lines: list[str]) -> str | None:
         if '"cwd"' in line:
             try:
                 cwd = json.loads(line).get("cwd")
-            except (ValueError, AttributeError):
+            except (ValueError, AttributeError, RecursionError):
                 continue
             if isinstance(cwd, str):
                 return cwd
     return None
 
 
+def _is_in(cwd: str | None, project: Path) -> bool:
+    """Whether `cwd` is `project` or below it, also when either is a link."""
+    if not cwd:
+        return False
+    given = Path(os.path.abspath(project.expanduser()))
+    return Path(cwd).is_relative_to(given) or Path(cwd).resolve().is_relative_to(given.resolve())
+
+
 async def _dreamed_until(memory: "Remfold", namespace: str) -> datetime | None:
-    """When the latest session that a dream has read ended."""
+    """When the latest session ended that a dream took facts from, or proposed
+    to. A failed dream counts if it had written them before it failed."""
     async with memory.pool.connection() as conn:
         row = await (
             await conn.execute(
                 "SELECT max(e.ended_at) FROM dream_runs r JOIN episodes e "
                 "ON e.id = ANY(r.episodes_in) AND e.namespace = r.namespace "
-                "WHERE r.namespace = %s AND r.status = 'succeeded'",
+                "WHERE r.namespace = %s AND e.ended_at <= now() "
+                "AND r.status IN ('succeeded', 'failed', 'running', 'proposed')",
                 (namespace,),
             )
         ).fetchone()
     return row[0] if row else None
 
 
+def _transcripts(report: BackfillReport) -> dict[str, tuple[Path, float, list[str]]]:
+    """The file, its time and its lines, by session ID."""
+    found: dict[str, tuple[Path, float, list[str]]] = {}
+    # One folder per project, or a project's own folder. Subagents' transcripts
+    # lie deeper; the hook does not log them either.
+    folders = [report.folder, *sorted(p for p in report.folder.iterdir() if p.is_dir())]
+    for folder in folders:
+        try:
+            paths = sorted(p for p in folder.iterdir() if p.suffix == ".jsonl")
+        except OSError as exc:
+            report.failed[folder] = str(exc)
+            continue
+        for path in paths:
+            try:
+                if path.exists() and not path.is_file():  # reading a pipe would never end
+                    continue
+                modified, lines = path.stat().st_mtime, read_lines(path)
+            except OSError as exc:
+                report.failed[path] = str(exc)
+                continue
+            session = storable(path.stem)
+            if session in found:  # a link, or a copy: the longest has it all
+                report.skipped["the same session as another file"] += 1
+                if len(lines) <= len(found[session][2]):
+                    continue
+            found[session] = (path, modified, lines)
+    return found
+
+
 def _scan(
     report: BackfillReport,
-    logged: dict[str, int],
+    logged: dict[str, Logged],
     until: datetime | None,
     project: Path | None,
     since: datetime | None,
 ) -> None:
     """Fill `report` with the sessions to log, oldest first, and those skipped."""
-    root = project.expanduser().resolve() if project else None
-    # Subagents' transcripts lie deeper. The hook does not log them either.
-    for path in report.folder.glob("*/*.jsonl"):
-        try:
-            recent = time.time() - path.stat().st_mtime < RUNNING_SECONDS
-            lines = read_lines(path)
-        except OSError as exc:
-            report.failed[path] = str(exc)
-            continue
+    now = time.time()
+    for session, (path, modified, lines) in _transcripts(report).items():
         cwd = _cwd(lines)
-        if root and not (cwd and Path(cwd).is_relative_to(root)):
+        if project and not _is_in(cwd, project):
             continue
-        start = logged.get(path.stem, 0)
-        steps = parse_transcript(lines[start:])
-        times = [step.at for step in steps if step.at]
+        before = logged.get(session, Logged())
+        try:
+            new = lines[before.start(lines) :]
+        except TranscriptRewritten as exc:
+            report.skipped[str(exc)] += 1
+            continue
+        written = datetime.fromtimestamp(min(modified, now), UTC)
+        steps = with_dates(parse_transcript(new), written)
+        times = [step.at or written for step in steps]
         last = max(times, default=None)
         if since and last and last < since:
             continue
-        if not steps:
-            report.skipped["already logged" if start else "empty"] += 1
-        elif recent:
+        if not last:
+            report.skipped["already logged" if before.lines else "empty"] += 1
+        elif 0 <= now - modified < RUNNING_SECONDS:
             report.skipped["changed in the last hour, so maybe still running"] += 1
         else:
-            old = bool(until and last and last < until)
+            old = bool(until and last < until)
             report.sessions.append(
-                Session(path, path.stem, len(steps), min(times, default=None), last, cwd, old)
+                Session(path, session, len(steps), min(times), last, written, cwd, old)
             )
-    undated = datetime.min.replace(tzinfo=UTC)
-    report.sessions.sort(key=lambda s: (s.last or undated, s.id))
+    report.sessions.sort(key=lambda s: (s.last, s.id))
 
 
 async def backfill(
@@ -146,32 +194,47 @@ async def backfill(
     if not await asyncio.to_thread(folder.is_dir):
         raise ValueError(f"no such folder: {folder}")
     report = BackfillReport(namespace, folder, dry_run)
-    async with memory.pool.connection() as conn:
-        logged = await logged_lines(conn, namespace)
-    until = None if dream_old else await _dreamed_until(memory, namespace)
-    await asyncio.to_thread(_scan, report, logged, until, project, since)
 
-    if not dry_run:
-        done = []
-        for session in report.sessions:
-            meta: dict[str, Any] = {"cwd": session.cwd, "end_reason": "backfill"}
-            try:
-                count = await log_transcript(
-                    memory,
-                    namespace,
-                    session.id,
-                    await asyncio.to_thread(read_lines, session.path),
-                    meta,
-                    dreamed=session.search_only,
-                )
-            except (OSError, psycopg.DataError) as exc:  # this session only
-                report.failed[session.path] = str(exc)
-                continue
-            if count:  # else the hook got to it first
-                done.append(session)
-        report.sessions = done
+    async def scan() -> None:
+        async with memory.pool.connection() as conn:
+            logged = await logged_lines(conn, namespace)
+        until = None if dream_old else await _dreamed_until(memory, namespace)
+        await asyncio.to_thread(_scan, report, logged, until, project, since)
+
+    if dry_run:
+        await scan()
+    else:
+        # A dream under way may be reading newer sessions than those here, which
+        # would then count as not older than anything dreamed.
+        async with dream_lock(memory.pool, namespace) as lock:
+            if lock is None:
+                raise ValueError("a dream is running for this namespace; try again when it ends")
+            await scan()
+            await _log(memory, report)
     report.waiting = len(await memory.episodes.undreamed(namespace, limit=10_000))
     return report
+
+
+async def _log(memory: "Remfold", report: BackfillReport) -> None:
+    done = []
+    for session in report.sessions:
+        meta: dict[str, Any] = {"cwd": session.cwd, "end_reason": "backfill"}
+        try:
+            count = await log_transcript(
+                memory,
+                report.namespace,
+                session.id,
+                await asyncio.to_thread(read_lines, session.path),
+                meta,
+                dreamed=session.search_only,
+                undated=session.written,
+            )
+        except (OSError, ValueError, RecursionError, psycopg.DataError) as exc:  # this one only
+            report.failed[session.path] = str(exc)
+            continue
+        if count:  # else the hook got to it first
+            done.append(replace(session, steps=count))
+    report.sessions = done
 
 
 def _count(n: int, noun: str) -> str:
@@ -184,8 +247,8 @@ def report_text(report: BackfillReport) -> str:
         lines = [f"No new sessions in {report.folder}."]
     else:
         verb = "Would log" if report.dry_run else "Logged"
-        times = [t for s in sessions for t in (s.first, s.last) if t]
-        span = f", {min(times):%Y-%m-%d} to {max(times):%Y-%m-%d}" if times else ""
+        first, last = min(s.first for s in sessions), max(s.last for s in sessions)
+        span = f", {first:%Y-%m-%d} to {last:%Y-%m-%d}"
         lines = [
             f"{verb} from {report.folder} into namespace {report.namespace}:",
             f"  {_count(len(sessions), 'session')}, "
@@ -196,8 +259,10 @@ def report_text(report: BackfillReport) -> str:
         if old := sum(s.search_only for s in sessions):
             lines.append(
                 f"{_count(old, 'session')} can be searched but will not be dreamed: older than "
-                "what this memory has already dreamed (--dream-old dreams them too)."
+                "what this memory has already dreamed."
             )
+            if report.dry_run:
+                lines.append("  Add --dream-old to dream them too. It can't be done afterwards.")
     lines += [f"Skipped {n:,}: {why}." for why, n in sorted(report.skipped.items())]
     lines += [f"Could not log {path}: {error}" for path, error in report.failed.items()]
     if report.dry_run and sessions:
@@ -207,4 +272,4 @@ def report_text(report: BackfillReport) -> str:
             f"{_count(report.waiting, 'session')} waiting for `remfold dream`, "
             "which reads up to 50 at a time."
         )
-    return "\n".join(lines)
+    return storable("\n".join(lines))  # a file's name may not be valid text

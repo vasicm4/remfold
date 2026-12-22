@@ -2,9 +2,13 @@
 written is what was shown."""
 
 import json
-from datetime import timedelta
+import shlex
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import UUID, uuid4
 
 import pytest
+from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from remfold.cli import main
@@ -14,7 +18,9 @@ from remfold.core.fakes import FakeChat
 from remfold.core.files import FileStore
 from remfold.dream.pipeline import Dreamer, DreamReport
 from remfold.dream.review import (
+    FileChange,
     NoProposal,
+    Review,
     StaleProposal,
     approve,
     changes_text,
@@ -23,7 +29,7 @@ from remfold.dream.review import (
     review_text,
 )
 from remfold.dream.rollback import rollback_dream
-from remfold.dream.runs import DreamRunStore
+from remfold.dream.runs import DreamRun, DreamRunStore
 from remfold.dream.worker import dream_once
 from remfold.forget import forget, report_text
 from remfold.inspect import dream_view, overview
@@ -225,6 +231,66 @@ async def test_namespaces_do_not_mix(pool: AsyncConnectionPool) -> None:
     assert await review(files, "u3") is None
 
 
+# ---------------------------------------------------------------- what is shown
+
+
+async def test_only_the_dream_that_was_shown_is_settled(pool: AsyncConnectionPool) -> None:
+    files = FileStore(pool)
+    first = (await propose(pool)).run
+    await discard(files, NS, first.id, redream=True)
+    second = (await Dreamer(pool, FakeChat(REPLIES), review=True).dream(NS)).run
+    assert second.id != first.id
+    for settle in (approve, discard):
+        with pytest.raises(NoProposal, match="not waiting for review any more"):
+            await settle(files, NS, first.id)
+    assert await contents(pool) == {ATLAS: SPLIT_SEED}
+    assert (await approve(files, NS, second.id)).status == "succeeded"
+
+
+def test_the_commands_name_the_dream_and_its_namespace() -> None:
+    run = DreamRun(
+        uuid4(), "it's me", datetime.now(UTC), None, "proposed", [], [], [], None, None, 0, 0, None
+    )
+    text = review_text(Review(run))
+    commands = [line.split() for line in text.splitlines() if line.startswith("  remfold")]
+    for line in [line for line in text.splitlines() if line.startswith("  remfold")]:
+        args = shlex.split(line)
+        assert args[2] == "--namespace=it's me" and args[3:5] == ["--dream", str(run.id)]
+    assert len(commands) == 2
+
+
+def test_a_diff_shows_every_change_and_nothing_else() -> None:
+    change = FileChange(
+        "a.md",
+        "- one\n- two\n",
+        "- one\u2028- two\n- evil\x1b[2K\x1b[1G- tea\n",
+        ["update: tidy\n\n=== other.md (removed)"],
+    )
+    text = changes_text([change])
+    assert "+- one\\u2028- two" in text and "+- evil\\x1b[2K\\x1b[1G- tea" in text
+    assert "\x1b" not in text and "\n=== other.md" not in text
+    assert "@@ -0,0 +1 @@\n+- x" in changes_text([FileChange("b.md", None, "- x\n", [])])
+
+
+async def test_operations_keep_their_numbers(pool: AsyncConnectionPool) -> None:
+    def replies() -> FakeChat:
+        ops = [
+            {"op": "delete", "path": "zz.md", "text": None, "reason": "no such file"},
+            {"op": "add", "path": "b.md", "content": "- b", "reason": "new"},
+        ]
+        return FakeChat([json.dumps(SPLIT_FINDINGS), json.dumps({"ops": ops})])
+
+    logs = []
+    for ns, waits in (("direct", False), ("reviewed", True)):
+        await FileStore(pool).add(ns, ATLAS, SPLIT_SEED, reason="seed")
+        await log_session(EpisodeStore(pool), ns, PROJECT_SPLIT)
+        run = (await Dreamer(pool, replies(), review=waits).dream(ns, consolidate=True)).run
+        if waits:
+            run = await approve(FileStore(pool), ns)
+        logs.append([(o["stage"], o["index"], o["op"]) for o in run.ops_applied + run.ops_rejected])
+    assert logs[0] == logs[1] and ("consolidate", 1, "add") in logs[0]
+
+
 # ---------------------------------------------------------------- forget
 
 
@@ -246,12 +312,75 @@ async def test_forgetting_a_word_the_proposal_is_built_with(
     await propose(pool)
     await forget(files, NS, text=text, dry_run=False)
     found = await review(files, NS)
-    assert found is not None
-    if found.stale:
-        with pytest.raises(StaleProposal):
-            await approve(files, NS)
-        review_text(found)
-    await discard(files, NS)
+    if found is None:
+        return
+    assert found.stale is None  # or it would have been dropped
+    await approve(files, NS)
+
+
+async def propose_edit(pool: AsyncConnectionPool, before: str, old: str, new: str) -> None:
+    """A proposal to replace `old` with `new` in a file that holds `before`."""
+    await FileStore(pool).add(NS, "a.md", before, reason="seed")
+    await log_session(EpisodeStore(pool), NS, [("user", f"it is {new} now")])
+    finding = {"kind": "fact", "statement": new, "file": "a.md", "replaces": old, "evidence": "e"}
+    dreamer = Dreamer(pool, FakeChat([json.dumps({"findings": [finding]})]), review=True)
+    report = await dreamer.dream(NS, consolidate=False)
+    assert report.run.status == "proposed", report
+
+
+@pytest.mark.parametrize(
+    ("before", "old", "new", "what", "gone"),
+    [
+        # The edit joins the text to what is in the file already.
+        ("- p95 checkout", "- p95 checkout", "p99 checkout", {"text": "p99 checkout"}, "p99 c"),
+        ("- PASSWORD=TBD", "- PASSWORD=TBD", "PASSWORD=hunter2zz9", {"secrets": True}, "hunter2"),
+        ("- password: hunter22", "- password: hunter22", "nothing", {"secrets": True}, "hunter22"),
+    ],
+)
+async def test_what_a_proposal_would_write_is_forgotten_too(
+    pool: AsyncConnectionPool, before: str, old: str, new: str, what: dict[str, Any], gone: str
+) -> None:
+    files = FileStore(pool)
+    await propose_edit(pool, before, old, new)
+    preview = await forget(files, NS, **what)
+    done = await forget(files, NS, **what, dry_run=False)
+    assert preview.proposal_dropped == done.proposal_dropped
+    if await review(files, NS):
+        await approve(files, NS)
+    assert gone not in await dump(pool)
+
+
+async def test_a_text_that_only_an_approval_would_make(pool: AsyncConnectionPool) -> None:
+    files = FileStore(pool)
+    await files.add(NS, "a.md", "- Reports p95 checkout", reason="seed")
+    episode = await log_session(EpisodeStore(pool), NS, [("user", "hi")])
+    run = await DreamRunStore(pool).start(NS)
+    [file] = await files.list_files(NS)
+    op = {"op": "update", "path": "a.md", "old_text": "p95", "new_text": "p99", "reason": "r"}
+    await DreamRunStore(pool).propose(
+        run.id,
+        {"stages": [{"stage": "apply", "ops": [op]}], "base": {"a.md": [file.id, file.version]}},
+        episodes=[UUID(str(episode))],
+        rejected=[],
+    )
+    preview = await forget(files, NS, text="p99 checkout")
+    assert preview.found and "Would discard the dream" in report_text(preview)
+    assert await review(files, NS) is not None
+    await forget(files, NS, text="p99 checkout", dry_run=False)
+    assert await review(files, NS) is None
+    assert len(await EpisodeStore(pool).undreamed(NS)) == 1  # the next dream reads it again
+
+
+async def test_forgetting_a_session_clears_what_was_rejected(pool: AsyncConnectionPool) -> None:
+    files = FileStore(pool)
+    report = await propose(pool)
+    async with pool.connection() as conn:
+        await conn.execute(
+            "UPDATE dream_runs SET ops_rejected = %s",
+            (Jsonb([{"op": "add", "text": "9 Oak Ave"}]),),
+        )
+    await forget(files, NS, session=report.run.episodes_in[0], dry_run=False)
+    assert "Oak" not in await dump(pool)
 
 
 async def test_a_forgotten_session_takes_the_proposal_with_it(pool: AsyncConnectionPool) -> None:
@@ -340,5 +469,5 @@ def test_cli_approve(cli_env, capsys: pytest.CaptureFixture[str]) -> None:  # no
     assert main(["dream", "--review"]) == 0
     assert main(["review", "--approve"]) == 0
     out = capsys.readouterr().out
-    assert "Approved dream" in out and "remfold rollback --dream" in out
+    assert "Approved dream" in out and f"remfold rollback --namespace={NS} --dream" in out
     assert len(seed(url, contents)) == 2

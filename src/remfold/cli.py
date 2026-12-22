@@ -31,7 +31,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="user",
         help="all your projects (the default), or only the current folder",
     )
-    setup.add_argument("--namespace", help="whose memory; the default is the one in the settings")
+    setup.add_argument(
+        "--namespace", type=_given, help="whose memory; the default is the one in the settings"
+    )
     setup.add_argument("--dry-run", action="store_true", help="only show what would change")
     setup.add_argument("--remove", action="store_true", help="disconnect; the memory is kept")
     setup.set_defaults(func=_cmd_setup)
@@ -56,10 +58,14 @@ def build_parser() -> argparse.ArgumentParser:
     backfill = sub.add_parser("backfill", help="log the Claude Code sessions from before Remfold")
     _ns_arg(backfill)
     backfill.add_argument(
-        "--path", metavar="DIR", help="the transcripts (default: ~/.claude/projects)"
+        "--path", type=_given, metavar="DIR", help="the transcripts (default: ~/.claude/projects)"
     )
-    backfill.add_argument("--project", metavar="DIR", help="only sessions run in this folder")
-    backfill.add_argument("--since", metavar="YYYY-MM-DD", help="only sessions active since then")
+    backfill.add_argument(
+        "--project", type=_given, metavar="DIR", help="only sessions run in this folder"
+    )
+    backfill.add_argument(
+        "--since", type=_given, metavar="YYYY-MM-DD", help="only sessions active since then"
+    )
     backfill.add_argument(
         "--dream-old",
         action="store_true",
@@ -99,6 +105,9 @@ def build_parser() -> argparse.ArgumentParser:
     settle = review.add_mutually_exclusive_group()
     settle.add_argument("--approve", action="store_true", help="write its changes to memory")
     settle.add_argument("--discard", action="store_true", help="drop its changes")
+    review.add_argument(
+        "--dream", metavar="ID", help="only if this is the dream that waits, not a later one"
+    )
     review.add_argument(
         "--redream",
         action="store_true",
@@ -154,8 +163,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _given(value: str) -> str:
+    """An option's value. Empty is a mistake, most likely a variable that is not
+    set: `forget --all --namespace "$USR"` must not take the default one."""
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must not be empty")
+    return value
+
+
 def _ns_arg(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--namespace", help="whose memory; overrides REMFOLD_NAMESPACE")
+    parser.add_argument(
+        "--namespace", type=_given, help="whose memory; overrides REMFOLD_NAMESPACE"
+    )
 
 
 def _namespace(args: argparse.Namespace) -> str:
@@ -175,6 +194,8 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         run(args.scope, namespace=args.namespace, dry_run=args.dry_run)
     except psycopg.OperationalError as exc:
         return _fail("setup", f"cannot connect to the database, nothing was changed: {exc}")
+    except psycopg.Error as exc:
+        return _fail("setup", f"cannot create the tables, nothing else was changed: {exc}")
     except (SetupError, MigrationError, ValueError, OSError) as exc:
         return _fail("setup", exc)
     return 0
@@ -301,7 +322,7 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
 
 def _cmd_dream(args: argparse.Namespace) -> int:
     async def go() -> int:
-        from remfold.dream.review import NEXT_STEPS, changes_text
+        from remfold.dream.review import changes_text, next_steps
         from remfold.inspect import report_summary
 
         memory = await _connect(run_worker=True)
@@ -316,7 +337,7 @@ def _cmd_dream(args: argparse.Namespace) -> int:
                 report = await memory.dream(ns, consolidate=args.consolidate, review=args.review)
                 print(report_summary(report))
                 if report.run and report.run.status == "proposed":
-                    print(f"\n{changes_text(report.changes)}\n\n{NEXT_STEPS}")
+                    print(f"\n{changes_text(report.changes)}\n\n{next_steps(report.run)}")
                 failed |= bool(report.run and report.run.status == "failed")
             await memory.flush(max_wait=120)  # embed the new memory lines before exiting
             return 1 if failed else 0
@@ -331,18 +352,19 @@ def _cmd_review(args: argparse.Namespace) -> int:
         return _fail("review", "--redream goes with --discard")
 
     async def go() -> int:
-        from remfold.dream.review import review_text
+        from remfold.dream.review import ns_option, review_text
 
         ns = _namespace(args)
+        dream = _uuid(args.dream) if args.dream else None
         memory = await _connect(run_worker=args.approve)
         try:
             if args.approve:
-                run = await memory.approve_dream(ns)
+                run = await memory.approve_dream(ns, dream)
                 print(f"Approved dream {run.id}: {len(run.ops_applied)} operation(s) applied.")
-                print(f"To undo it: remfold rollback --dream {run.id}")
+                print(f"To undo it: remfold rollback {ns_option(ns)} --dream {run.id}")
                 await memory.flush(max_wait=120)
             elif args.discard:
-                run = await memory.discard_dream(ns, redream=args.redream)
+                run = await memory.discard_dream(ns, dream, redream=args.redream)
                 then = "will be dreamed again" if args.redream else "count as dreamed"
                 print(f"Discarded dream {run.id}. Its {len(run.episodes_in)} session(s) {then}.")
             elif found := await memory.review(ns):
@@ -537,18 +559,23 @@ def _cmd_init(args: argparse.Namespace) -> int:
     import psycopg
 
     from remfold.config import get_settings
+    from remfold.core.db import database_name
     from remfold.core.migrate import MigrationError, migrate
 
     settings = get_settings()
     url = args.database_url or settings.database_url
     dim = args.embedding_dim or settings.embedding_dim
     try:
+        database_name(url)  # is it valid?
         applied = migrate(url, dim)
-    except MigrationError as exc:
+    except (MigrationError, ValueError) as exc:
         print(f"remfold init: {exc}", file=sys.stderr)
         return 1
     except psycopg.OperationalError as exc:
         print(f"remfold init: cannot connect to the database: {exc}", file=sys.stderr)
+        return 1
+    except psycopg.Error as exc:  # no right to create tables, or no pgvector
+        print(f"remfold init: cannot create the tables: {exc}", file=sys.stderr)
         return 1
     if sys.stdout.isatty():
         print_banner(sys.stdout)
