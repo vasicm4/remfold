@@ -313,7 +313,7 @@ Known and left for later:
   - Rollback took a path the dream itself freed and reused (merge source, then add) for a re-creation after the dream and asked for `--force`.
   - Also: `dream()` gave its lock connection back to the pool with autocommit off. It now restores the connection's setting.
   - Not fixed, needs a decision: one session that always makes the extract call fail blocks every later dream in its namespace, since each dream retries the same oldest sessions. (Fixed on Dec 22, below.)
-- **Fixed after 0.1.2: the Dec 22 bug review.** A second read of `src/`, each bug reproduced by a failing test first (`tests/test_regressions.py`, `tests/test_chunking.py`, `tests/test_dream_cli.py`):
+- **Also fixed in 0.1.2: the Dec 22 bug review.** A second read of `src/`, each bug reproduced by a failing test first (`tests/test_regressions.py`, `tests/test_chunking.py`, `tests/test_dream_cli.py`): Released on Dec 22.
   - Findings became operations against the memory read before the model calls. If an agent changed the line meanwhile, the correction was rejected while its session was still marked dreamed. They are now worked out inside the write transaction.
   - Consolidate could delete a whole file that had changed since the model saw it, or that was only listed by summary. Such a delete is now rejected.
   - Split and merge missed some lost entries: only a-z and 0-9 counted as words, and a changed number passed as a rewording. Words of any script now count, and every number must survive. Entries are added back with their line breaks (a code block used to be squashed onto one line).
