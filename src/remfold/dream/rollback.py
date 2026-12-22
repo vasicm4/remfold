@@ -64,13 +64,14 @@ async def rollback_dream(
         # Paths whose live file the dream created. A path it deleted and then
         # created again (a merge frees it, a later operation reuses it) was not
         # re-created after the dream: that new file is checked, and removed,
-        # on its own row.
+        # on its own row. Nor does the rollback touch a file the dream both
+        # created and removed, so its path is free for others to use.
         created = {row[1] for row in touched if row[2] == 1 and not row[5]}
         conflicts = []
-        for _fid, path, _first, last_v, live_v, deleted, _before in touched:
+        for _fid, path, first_v, last_v, live_v, deleted, _before in touched:
             if live_v != last_v:
                 conflicts.append(path)
-            elif deleted and path not in created and await batch.exists(path):
+            elif deleted and first_v > 1 and path not in created and await batch.exists(path):
                 conflicts.append(f"{path} (re-created)")
         if conflicts and not force:
             raise RollbackConflict(conflicts)

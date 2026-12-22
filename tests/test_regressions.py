@@ -493,3 +493,24 @@ def test_a_restored_sub_item_does_not_join_another_entry() -> None:
     [(_, content)], restored = _keep_lost_entries(source, [("a.md", "- Kestrel\n- Heron\n")])
     assert restored == 1
     assert content == "- Kestrel\n- Heron\n- owned by Priya\n  since March"
+
+
+async def test_rollback_ignores_a_path_the_dream_only_passed_through(
+    pool: AsyncConnectionPool,
+) -> None:
+    files, runs = FileStore(pool), DreamRunStore(pool)
+    run = await runs.start(REVIEW_NS)
+    proposal = parse_ops(
+        [
+            {"op": "add", "path": "tmp.md", "content": "- fact", "reason": "new"},
+            {"op": "delete", "path": "tmp.md", "reason": "duplicate"},
+            {"op": "add", "path": "kept.md", "content": "- fact", "reason": "new"},
+        ]
+    )
+    await apply_ops(files, REVIEW_NS, proposal, dream_run_id=run.id, strict=True)
+    await runs.finish(run.id, "succeeded")
+    await files.write(REVIEW_NS, "tmp.md", "- written by the user", reason="later")
+
+    result = await rollback_dream(files, REVIEW_NS, run.id)  # leaves tmp.md alone: no conflict
+    assert result.removed == ["kept.md"]
+    assert (await files.read(REVIEW_NS, "tmp.md")).content == "- written by the user\n"
