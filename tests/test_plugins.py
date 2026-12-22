@@ -83,11 +83,15 @@ async def test_blank_steps_are_skipped_and_long_ones_cut(pool: AsyncConnectionPo
 
 
 async def test_logging_failures_do_not_break_the_agent(
-    pool: AsyncConnectionPool, caplog: pytest.LogCaptureFixture
+    pool: AsyncConnectionPool, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     plugin = make_plugin(pool)
     await plugin.on_session_start()
-    await plugin.episodes.close_episode(plugin.episode_id)  # closed behind the plugin's back
+
+    async def down(*_args: object) -> None:
+        raise ConnectionError("database is down")
+
+    monkeypatch.setattr(plugin.episodes, "append_step", down)
     with caplog.at_level(logging.WARNING, logger="remfold.plugins"):
         await plugin.on_step(Role.USER, "lost")
         await plugin.on_step("robot", "bad role")

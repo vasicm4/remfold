@@ -30,22 +30,34 @@ def _cap(text: str, limit: int) -> str:
     return text[:limit] + f" [... {len(text) - limit} more characters]"
 
 
+def shown_in_full(files: Sequence[MemoryFile], budget: int) -> list[MemoryFile]:
+    """The files whose text `render_memory` shows: in order, each that still
+    fits what is left of `budget`."""
+    shown = []
+    for f in files:
+        if len(f.content) <= budget:
+            shown.append(f)
+            budget -= len(f.content)
+    return shown
+
+
 def render_memory(files: Sequence[MemoryFile], budget: int, *, dates: bool = False) -> str:
-    """Memory files in path order: in full while they fit `budget`, then by
-    path and summary only. Paths are shown exactly as operations must use them.
-    With `dates`, each header gives the file's last update and size."""
+    """Memory files in path order: in full while they fit `budget` (see
+    `shown_in_full`), then by path and summary only. Paths are shown exactly as
+    operations must use them. With `dates`, each header gives the file's last
+    update and size."""
     if not files:
         return "(memory is empty)"
+    shown = {f.path for f in shown_in_full(files, budget)}
     full: list[str] = []
     listed: list[str] = []
     for f in files:
-        if len(f.content) <= budget:
+        if f.path in shown:
             meta = ""
             if dates:
                 updated = f.updated_at.astimezone(UTC).strftime("%Y-%m-%d")
                 meta = f" (updated {updated}, {len(f.content)} characters)"
             full.append(f"=== {f.path}{meta} ===\n{f.content.rstrip()}")
-            budget -= len(f.content)
         else:
             listed.append(f"- {f.path}: {f.summary}")
     out = "\n\n".join(full)

@@ -223,3 +223,14 @@ def test_cli_worker_once_closes_and_dreams(cli_env, capsys: pytest.CaptureFixtur
         assert len(await DreamRunStore(pool).recent("u2")) == 1
 
     seed(url, check)
+
+
+def test_cli_worker_once_reports_a_failed_dream(cli_env) -> None:
+    url, replies = cli_env
+
+    async def prepare(pool: AsyncConnectionPool) -> None:
+        await log_session(EpisodeStore(pool), NS, [("user", "hi")])
+
+    seed(url, prepare)
+    replies += ["bad", "bad", "bad"]
+    assert main(["worker", "--once"]) == 1

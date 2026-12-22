@@ -54,6 +54,15 @@ class Usage:
         return Usage(self.tokens_in + other.tokens_in, self.tokens_out + other.tokens_out)
 
 
+class InvalidReply(LLMError):
+    """The model answered, but never with output that fits the schema. Unlike
+    an outage, this says something about the request, not the model."""
+
+    def __init__(self, message: str, usage: Usage) -> None:
+        super().__init__(message)
+        self.usage = usage  # what the attempts cost
+
+
 @dataclass(frozen=True)
 class ChatResult:
     text: str
@@ -441,7 +450,8 @@ class LiteLLMChat:
         max_tokens: int | None = None,
         retries: int = 1,
     ) -> StructuredResult[T]:
-        """Ask for JSON matching `schema`. Invalid output gets `retries` repair attempts."""
+        """Ask for JSON matching `schema`. Invalid output gets `retries` repair
+        attempts, then raises `InvalidReply`."""
         schema_id = [schema.__module__, schema.__qualname__, schema.model_json_schema()]
         key = self._key(
             "structured", messages, temperature=temperature, max_tokens=max_tokens, schema=schema_id
@@ -460,9 +470,10 @@ class LiteLLMChat:
                 value = schema.model_validate_json(raw)
             except ValidationError as exc:
                 if attempt == retries:
-                    raise LLMError(
+                    raise InvalidReply(
                         f"{self.model} did not return valid {schema.__name__} "
-                        f"after {retries + 1} attempts: {exc}"
+                        f"after {retries + 1} attempts: {exc}",
+                        total,
                     ) from exc
                 convo += [
                     {"role": "assistant", "content": text},

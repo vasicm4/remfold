@@ -1,10 +1,12 @@
-"""Bugs found in reviews (week 1, and the Dec 18 review fixed in 0.1.2). Each test
-reproduces one, then guards the fix."""
+"""Bugs found in reviews (week 1, the Dec 18 review fixed in 0.1.2, and the Dec 22
+review). Each test reproduces one, then guards the fix."""
 
 import asyncio
+import io
 import json
-from collections.abc import Sequence
-from datetime import UTC, datetime
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import psycopg
 import pytest
@@ -20,13 +22,15 @@ from remfold.core.fakes import FakeChat, FakeEmbedder
 from remfold.core.files import FileStore, MemoryFile
 from remfold.core.llm import EmbedKind, LLMError
 from remfold.core.search import Searcher
-from remfold.dream.apply import apply_ops, parse_ops
+from remfold.dream.apply import _keep_lost_entries, apply_ops, parse_ops
 from remfold.dream.extract import Finding
 from remfold.dream.pipeline import Dreamer
 from remfold.dream.rollback import RollbackConflict, rollback_dream
 from remfold.dream.runs import DreamRunStore
 from remfold.dream.write import findings_to_ops
+from remfold.plugins import MemoryPlugin
 from tests.conftest import TEST_EMBEDDING_DIM as DIM
+from tests.dream_sessions import log_session
 from tests.test_bench import FIXTURE
 
 
@@ -351,3 +355,260 @@ async def test_rollback_still_sees_a_path_re_created_after_the_dream(
 
     with pytest.raises(RollbackConflict, match=r"x\.md \(re-created\)"):
         await rollback_dream(files, REVIEW_NS, run.id)
+
+
+# ---------------------------------------------------------------- Dec 22 review
+
+
+def _fact(statement: str, file: str = "projects/falcon.md", replaces: str | None = None) -> dict:
+    return {
+        "kind": "fact",
+        "statement": statement,
+        "file": file,
+        "replaces": replaces,
+        "evidence": "s1",
+    }
+
+
+def _findings(*facts: dict) -> str:
+    return json.dumps({"findings": list(facts)})
+
+
+class MeddlingChat(FakeChat):
+    """Runs `meddle(call number)` before each reply: what others do to memory
+    while the model is thinking."""
+
+    def __init__(self, replies: Sequence[object], meddle: Callable[[int], Awaitable[None]]) -> None:
+        super().__init__(replies)
+        self.meddle = meddle
+
+    async def structured(self, messages, schema, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        await self.meddle(len(self.calls))
+        return await super().structured(messages, schema, **kwargs)
+
+
+async def test_a_correction_survives_a_write_during_the_dream(pool: AsyncConnectionPool) -> None:
+    files, episodes = FileStore(pool), EpisodeStore(pool)
+    path = "projects/falcon.md"
+    await files.write(REVIEW_NS, path, "# Falcon\n\n- Deadline is May 12\n", reason="seed")
+    await log_session(episodes, REVIEW_NS, [("user", "The deadline is now June 1.")])
+
+    async def meddle(_call: int) -> None:
+        await files.update(REVIEW_NS, path, "is May 12", "is May 12, says Ana", reason="detail")
+
+    correction = _fact("Deadline is June 1", replaces="- Deadline is May 12")
+    chat = MeddlingChat([_findings(correction)], meddle)
+    report = await Dreamer(pool, chat, files=files).dream(REVIEW_NS, consolidate=False)
+    assert report.applied and not report.applied.rejected
+    # The old text is gone, so the finding is added; it must not be dropped.
+    assert "- Deadline is June 1\n" in (await files.read(REVIEW_NS, path)).content
+
+
+async def test_consolidate_cannot_delete_a_file_it_did_not_see(pool: AsyncConnectionPool) -> None:
+    files = FileStore(pool)
+    await files.write(REVIEW_NS, "changed.md", "- old fact", reason="seed")
+    await files.write(REVIEW_NS, "long.md", "- " + "long fact " * 50, reason="seed")
+    await files.write(REVIEW_NS, "stale.md", "- stale fact", reason="seed")
+
+    async def meddle(_call: int) -> None:
+        await files.add(REVIEW_NS, "changed.md", "- fact added meanwhile", reason="agent")
+
+    deletes = [
+        {"op": "delete", "path": p, "reason": "stale"}
+        for p in ("changed.md", "long.md", "stale.md")
+    ]
+    chat = MeddlingChat([json.dumps({"ops": deletes})], meddle)
+    dreamer = Dreamer(pool, chat, files=files, memory_chars=200)
+    report = await dreamer.dream(REVIEW_NS, consolidate=True)
+    assert "- long.md:" in chat.calls[0][-1]["content"]  # too long: listed by summary only
+    assert [f.path for f in await files.list_files(REVIEW_NS)] == ["changed.md", "long.md"]
+    assert [o.op.path for o in report.consolidated.rejected] == ["changed.md", "long.md"]
+
+
+async def test_one_unusable_reply_does_not_block_the_other_sessions(
+    pool: AsyncConnectionPool,
+) -> None:
+    files, episodes = FileStore(pool), EpisodeStore(pool)
+    bad = await log_session(episodes, REVIEW_NS, [("user", "first")])
+    good = await log_session(episodes, REVIEW_NS, [("user", "second")])
+    chat = FakeChat(["bad", "bad", "bad", _findings(_fact("Falcon uses Postgres 16"))])
+    report = await Dreamer(pool, chat).dream(REVIEW_NS, consolidate=False)
+    assert report.run.status == "succeeded"
+    assert str(bad) in report.run.error and "\n" not in report.run.error
+    assert [str(e) for e in report.run.episodes_in] == [str(good)]
+    assert [str(e.id) for e in await episodes.undreamed(REVIEW_NS)] == [str(bad)]
+    assert "Postgres 16" in (await files.read(REVIEW_NS, "projects/falcon.md")).content
+
+
+async def test_a_partly_unusable_session_is_left_whole_for_the_next_dream(
+    pool: AsyncConnectionPool,
+) -> None:
+    files, episodes = FileStore(pool), EpisodeStore(pool)
+    long = await log_session(episodes, REVIEW_NS, [("user", "x" * 1500), ("user", "y" * 1500)])
+    await log_session(episodes, REVIEW_NS, [("user", "short")])
+    chat = FakeChat(
+        [_findings(_fact("From part one")), "bad", "bad", "bad", _findings(_fact("From short"))]
+    )
+    await Dreamer(pool, chat, max_input_chars=2000).dream(REVIEW_NS, consolidate=False)
+    assert "From part one" not in chat.calls[-1][-1]["content"]  # it will not be saved
+    content = (await files.read(REVIEW_NS, "projects/falcon.md")).content
+    assert "From short" in content and "From part one" not in content
+    assert [str(e.id) for e in await episodes.undreamed(REVIEW_NS)] == [str(long)]
+
+
+async def test_a_model_outage_still_fails_the_whole_dream(pool: AsyncConnectionPool) -> None:
+    episodes = EpisodeStore(pool)
+    for text in ("first", "second"):
+        await log_session(episodes, REVIEW_NS, [("user", text)])
+    chat = FakeChat([_findings(_fact("Falcon uses Postgres 16"))])  # then it is down
+    report = await Dreamer(pool, chat).dream(REVIEW_NS)
+    assert report.run.status == "failed"
+    assert len(await episodes.undreamed(REVIEW_NS)) == 2
+    assert await FileStore(pool).list_files(REVIEW_NS) == []
+
+
+@pytest.mark.parametrize(
+    ("entry", "rewritten"),
+    [
+        ("- Команда перешла с Kafka на другой брокер", "- Kafka хранит логи"),
+        ("- ユーザーは紅茶が好き", "- ユーザーは東京に住んでいる"),
+        ("- Kestrel release deadline moved to May 12 2026", "- Kestrel release deadline: May 2026"),
+    ],
+)
+def test_split_and_merge_notice_a_lost_entry(entry: str, rewritten: str) -> None:
+    [(_, content)], restored = _keep_lost_entries(entry, [("a.md", rewritten)])
+    assert restored == 1 and content.endswith("\n" + entry)
+
+
+def test_a_restored_code_block_keeps_its_lines() -> None:
+    block = "```sh\nmake build\n  make ship\n```"
+    source = f"# Deploy\n\n- Owner is Priya\n\n{block}\n\n- Runs nightly\n"
+    [(_, content)], restored = _keep_lost_entries(source, [("a.md", "# D\n\n- Owner is Priya\n")])
+    assert restored == 2
+    assert f"\n{block}\n" in content and content.rstrip().endswith("- Runs nightly")
+
+
+def test_a_restored_sub_item_does_not_join_another_entry() -> None:
+    source = "- Kestrel\n  - owned by Priya\n    since March\n"
+    [(_, content)], restored = _keep_lost_entries(source, [("a.md", "- Kestrel\n- Heron\n")])
+    assert restored == 1
+    assert content == "- Kestrel\n- Heron\n- owned by Priya\n  since March"
+
+
+async def test_rollback_ignores_a_path_the_dream_only_passed_through(
+    pool: AsyncConnectionPool,
+) -> None:
+    files, runs = FileStore(pool), DreamRunStore(pool)
+    run = await runs.start(REVIEW_NS)
+    proposal = parse_ops(
+        [
+            {"op": "add", "path": "tmp.md", "content": "- fact", "reason": "new"},
+            {"op": "delete", "path": "tmp.md", "reason": "duplicate"},
+            {"op": "add", "path": "kept.md", "content": "- fact", "reason": "new"},
+        ]
+    )
+    await apply_ops(files, REVIEW_NS, proposal, dream_run_id=run.id, strict=True)
+    await runs.finish(run.id, "succeeded")
+    await files.write(REVIEW_NS, "tmp.md", "- written by the user", reason="later")
+
+    result = await rollback_dream(files, REVIEW_NS, run.id)  # leaves tmp.md alone: no conflict
+    assert result.removed == ["kept.md"]
+    assert (await files.read(REVIEW_NS, "tmp.md")).content == "- written by the user\n"
+
+
+def test_transcript_lines_end_only_at_newlines(tmp_path: Path) -> None:
+    from remfold.claude_hooks import parse_transcript, read_transcript
+
+    texts = ["use\u2028tabs", "next\x85line", "plain"]
+    records = [{"type": "user", "message": {"content": t}} for t in texts]
+    path = tmp_path / "t.jsonl"
+    path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), "utf-8")
+    lines = read_transcript({"session_id": "s1", "transcript_path": str(path)})
+    assert lines is not None and len(lines) == 3  # no extra line for the final newline
+    assert [s.content for s in parse_transcript(lines)] == texts
+
+
+async def test_half_an_emoji_does_not_lose_the_step(pool: AsyncConnectionPool) -> None:
+    episodes = EpisodeStore(pool)
+    plugin = MemoryPlugin(REVIEW_NS, episodes=episodes, files=FileStore(pool), strict=True)
+    start = await plugin.on_session_start()
+    await plugin.on_step(Role.USER, json.loads('"cut \\ud83d here, whole \\ud83d\\ude00"'))
+    [step] = await episodes.list_steps(start.episode_id)
+    assert step.content == "cut \ufffd here, whole \U0001f600"
+
+
+async def test_a_session_resumed_after_the_idle_close_is_still_logged(
+    pool: AsyncConnectionPool,
+) -> None:
+    episodes = EpisodeStore(pool)
+    plugin = MemoryPlugin(REVIEW_NS, episodes=episodes, files=FileStore(pool))
+    start = await plugin.on_session_start({"harness": "test"})
+    await plugin.on_step(Role.USER, "before the break")
+    assert await episodes.close_idle(timedelta(0)) == [start.episode_id]
+
+    await asyncio.gather(*(plugin.on_step(Role.USER, f"after {i}") for i in range(3)))
+    follow_on = plugin.episode_id
+    assert follow_on is not None and follow_on != start.episode_id
+    assert len(await episodes.list_steps(follow_on)) == 3  # one follow-on, not three
+    ended = await plugin.on_session_end()
+    assert ended is not None and ended.metadata["continues"] == str(start.episode_id)
+    assert len(await episodes.undreamed(REVIEW_NS)) == 2
+
+
+async def test_structured_tool_results_keep_their_letters(pool: AsyncConnectionPool) -> None:
+    episodes = EpisodeStore(pool)
+    plugin = MemoryPlugin(REVIEW_NS, episodes=episodes, files=FileStore(pool), strict=True)
+    start = await plugin.on_session_start()
+    await plugin.on_tool_result("lookup", {"city": "Niš"})
+    [step] = await episodes.list_steps(start.episode_id)
+    assert step.content == '{"city": "Niš"}'
+
+
+async def test_a_lone_unembeddable_step_does_not_block_memory_files(
+    pool: AsyncConnectionPool,
+) -> None:
+    episodes, files = EpisodeStore(pool), FileStore(pool)
+    ep = await episodes.open_episode("u1")
+    await episodes.append_step(ep.id, Role.USER, "POISON")
+    await files.add("u1", "a.md", "- a fact", reason="seed")
+    worker = EmbeddingWorker(pool, PoisonEmbedder(DIM), min_backoff=0.01)
+    assert await worker.drain() == 1
+    assert [c.embedded for c in await files.chunks("u1", "a.md")] == [True]
+    assert await worker.drain() == 0  # the poison row is set aside, not an outage
+
+
+async def test_an_embedding_outage_is_still_raised(pool: AsyncConnectionPool) -> None:
+    episodes, files = EpisodeStore(pool), FileStore(pool)
+    ep = await episodes.open_episode("u1")
+    await episodes.append_step(ep.id, Role.USER, "POISON one")
+    await files.add("u1", "a.md", "- POISON two", reason="seed")
+    worker = EmbeddingWorker(pool, PoisonEmbedder(DIM))
+    with pytest.raises(LLMError):
+        await worker.drain()
+    worker.embedder = FakeEmbedder(DIM)
+    assert await worker.drain() == 2  # nothing was set aside: both are embedded at once
+
+
+def test_hook_with_invalid_settings_does_not_fail_the_session(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    from remfold.cli import main
+    from remfold.config import get_settings
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REMFOLD_EMBEDDING_DIM", "3072")
+    monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
+    get_settings.cache_clear()
+    try:
+        assert main(["hook", "session-start"]) == 0
+    finally:
+        get_settings.cache_clear()
+    assert "remfold hook session-start:" in capsys.readouterr().err
+
+
+def test_cache_dir_expands_the_home_folder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from remfold.config import Settings
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("REMFOLD_CACHE_DIR", "~/cache")
+    assert Settings(_env_file=None).cache_dir == tmp_path / "cache"

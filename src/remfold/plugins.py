@@ -14,12 +14,13 @@ break the agent, unless `strict=True`.
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from remfold.core.episodes import Episode, EpisodeStore, Role
+from remfold.core.episodes import Episode, EpisodeClosed, EpisodeStore, Role
 from remfold.core.files import FileStore
 
 log = logging.getLogger("remfold.plugins")
@@ -87,13 +88,14 @@ async def build_memory_prompt(
 
 
 MAX_STEP_CHARS = 100_000
+_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
 
 
 def cap_step(content: str, limit: int = MAX_STEP_CHARS) -> str:
     """Cut a step's text to `limit` characters, saying how much was left out.
-    NUL characters (binary tool output), which Postgres text cannot hold,
-    become U+FFFD."""
-    content = content.replace("\x00", "\ufffd")
+    Characters Postgres text cannot hold become U+FFFD: NUL (binary tool
+    output) and lone surrogates (an emoji cut in half by a JavaScript client)."""
+    content = _UNSTORABLE.sub("\ufffd", content)
     if len(content) <= limit:
         return content
     return content[:limit] + f"\n[... {len(content) - limit} more characters not logged]"
@@ -131,11 +133,13 @@ class MemoryPlugin:
         self.max_step_chars = max_step_chars
         self.inline_chars = inline_chars
         self._episode_id: UUID | None = None
+        self._metadata: dict[str, Any] = {}
         self._lock = asyncio.Lock()
 
     @property
     def episode_id(self) -> UUID | None:
-        """The open episode, if a session is running."""
+        """The open episode, if a session is running. It changes when the
+        episode was closed for being idle and a later step opened another."""
         return self._episode_id
 
     # ------------------------------------------------------------ session start
@@ -149,13 +153,25 @@ class MemoryPlugin:
             if self._episode_id is not None:
                 raise RuntimeError("a session is already running; end it first")
             episode = await self.episodes.open_episode(self.namespace, metadata)
-            self._episode_id = episode.id
+            self._episode_id, self._metadata = episode.id, dict(metadata or {})
         return SessionStart(episode.id, await self.memory_prompt())
 
     async def _ensure_episode(self) -> UUID:
         async with self._lock:
             if self._episode_id is None:
-                episode = await self.episodes.open_episode(self.namespace, {"auto_started": True})
+                metadata = {"auto_started": True}
+                episode = await self.episodes.open_episode(self.namespace, metadata)
+                self._episode_id, self._metadata = episode.id, metadata
+            return self._episode_id
+
+    async def _continue_after(self, closed: UUID) -> UUID | None:
+        """The episode to log to now that `closed` turned out to be closed: the
+        dreaming worker ends idle sessions, and this one went on after a break.
+        None if the session has ended."""
+        async with self._lock:
+            if self._episode_id == closed:
+                metadata = self._metadata | {"continues": str(closed)}
+                episode = await self.episodes.open_episode(self.namespace, metadata)
                 self._episode_id = episode.id
             return self._episode_id
 
@@ -171,7 +187,13 @@ class MemoryPlugin:
         try:
             role = Role(role)
             episode_id = await self._ensure_episode()
-            await self.episodes.append_step(episode_id, role, content, metadata)
+            try:
+                await self.episodes.append_step(episode_id, role, content, metadata)
+            except EpisodeClosed:
+                follow_on = await self._continue_after(episode_id)
+                if follow_on is None:
+                    raise
+                await self.episodes.append_step(follow_on, role, content, metadata)
         except Exception:
             if self.strict:
                 raise
@@ -184,7 +206,11 @@ class MemoryPlugin:
     async def on_tool_result(
         self, name: str, output: Any, *, call_id: str | None = None, is_error: bool = False
     ) -> None:
-        text = output if isinstance(output, str) else json.dumps(output, default=str)
+        text = (
+            output
+            if isinstance(output, str)
+            else json.dumps(output, ensure_ascii=False, default=str)
+        )
         meta = _tool_meta(name, call_id) | ({"is_error": True} if is_error else {})
         await self.on_step(Role.TOOL_RESULT, text, meta)
 

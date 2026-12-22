@@ -111,7 +111,7 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
 def _cmd_hook(args: argparse.Namespace) -> int:
     from remfold.claude_hooks import run_hook
 
-    return run_hook(args.event, _namespace(args), sys.stdin.read())
+    return run_hook(args.event, args.namespace, sys.stdin.read())
 
 
 def _fail(command: str, message: object) -> int:
@@ -204,7 +204,8 @@ def _cmd_worker(args: argparse.Namespace) -> int:
         dreamer = memory.dreamer()
         idle = timedelta(hours=s.episode_idle_hours)
 
-        async def tick() -> None:
+        async def tick() -> bool:
+            """One round of dreams. Returns whether all of them went through."""
             result = await dream_once(
                 dreamer,
                 memory.episodes,
@@ -213,12 +214,14 @@ def _cmd_worker(args: argparse.Namespace) -> int:
             )
             if not result.reports and not result.errors:
                 log.info("no sessions waiting")
+            failed = any(r.run and r.run.status == "failed" for r in result.reports)
+            return not (failed or result.errors)
 
         try:
             if args.once:
-                await tick()
+                ok = await tick()
                 await memory.flush(max_wait=120)
-                return 0
+                return 0 if ok else 1
             hours = args.interval_hours or s.dream_interval_hours
             scheduler = AsyncIOScheduler()
             scheduler.add_job(

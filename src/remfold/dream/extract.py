@@ -2,12 +2,13 @@
 what is worth remembering and which file it belongs in."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, get_args
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from remfold.core.llm import ChatModel, Usage
+from remfold.core.llm import ChatModel, InvalidReply, LLMError, Usage
 from remfold.dream.context import SessionUnit, load_prompt
 
 EXTRACT_PROMPT_VERSION = "extract_v3"
@@ -55,6 +56,7 @@ class ExtractResult:
     findings: list[Finding]
     usage: Usage
     calls: int
+    failed: dict[UUID, str] = field(default_factory=dict)  # session -> why it was skipped
 
 
 def extract_messages(memory: str, batch: Sequence[SessionUnit]) -> list[dict[str, str]]:
@@ -81,20 +83,41 @@ async def extract(
     chat: ChatModel, memory: str, batches: Sequence[Sequence[SessionUnit]]
 ) -> ExtractResult:
     """One extract call per batch of session units, in order. Each call sees
-    `memory` and the findings of the calls before it.
+    `memory` and the findings of the calls before it. Findings are returned
+    in order.
 
-    Findings from every batch are returned in order. A model that keeps
-    returning invalid JSON raises `LLMError`.
+    A session the model keeps answering with invalid JSON is skipped whole,
+    earlier parts included, and reported in `failed`, so it cannot hold up the
+    others. Any other `LLMError` (the model is down), or no session at all
+    getting through, raises.
     """
-    findings: list[Finding] = []
+    found: list[tuple[set[UUID], Finding]] = []
+    failed: dict[UUID, str] = {}
     usage = Usage()
+    calls = 0
+
+    def kept() -> list[Finding]:
+        return [f for sessions, f in found if not sessions & failed.keys()]
+
     for batch in batches:
-        result = await chat.structured(
-            extract_messages(with_found(memory, findings), batch),
-            Findings,
-            retries=2,
-            max_tokens=MAX_OUTPUT_TOKENS,
-        )
-        findings += result.value.findings
+        sessions = {unit.episode_id for unit in batch}
+        if sessions & failed.keys():
+            continue  # an earlier part of this session failed
+        calls += 1
+        try:
+            result = await chat.structured(
+                extract_messages(with_found(memory, kept()), batch),
+                Findings,
+                retries=2,
+                max_tokens=MAX_OUTPUT_TOKENS,
+            )
+        except InvalidReply as exc:
+            # The first line says enough; the rest is pydantic's error list.
+            failed |= dict.fromkeys(sessions, str(exc).split("\n", 1)[0])
+            usage += exc.usage
+            continue
+        found += [(sessions, f) for f in result.value.findings]
         usage += result.usage
-    return ExtractResult(findings, usage, len(batches))
+    if failed and all(unit.episode_id in failed for batch in batches for unit in batch):
+        raise LLMError(f"no usable reply for any session: {next(iter(failed.values()))}")
+    return ExtractResult(kept(), usage, calls, failed)

@@ -11,6 +11,7 @@ from pydantic import BaseModel, ValidationError
 from remfold.core.llm import (
     ChatResult,
     EmbedKind,
+    InvalidReply,
     LLMError,
     Message,
     StructuredResult,
@@ -108,7 +109,7 @@ class FakeChat:
                 return StructuredResult(schema.model_validate_json(text), total, self.model)
             except ValidationError as exc:
                 if attempt == retries:
-                    raise LLMError(f"invalid {schema.__name__}: {exc}") from exc
+                    raise InvalidReply(f"invalid {schema.__name__}: {exc}", total) from exc
         raise AssertionError("unreachable")
 
     async def tool_turn(
