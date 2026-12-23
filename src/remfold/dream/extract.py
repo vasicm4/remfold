@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from remfold.core.llm import ChatModel, InvalidReply, LLMError, Usage
 from remfold.dream.context import SessionUnit, load_prompt
+from remfold.dream.ops import Text
 
 EXTRACT_PROMPT_VERSION = "extract_v3"
 MAX_OUTPUT_TOKENS = 4_000  # a runaway reply fails fast instead of running to the timeout
@@ -23,12 +24,12 @@ class Finding(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     kind: Kind
-    statement: str = Field(min_length=1, description="One self-contained statement.")
-    file: str = Field(min_length=1, description="The memory file it belongs in.")
-    replaces: str | None = Field(
+    statement: Text = Field(min_length=1, description="One self-contained statement.")
+    file: Text = Field(min_length=1, description="The memory file it belongs in.")
+    replaces: Text | None = Field(
         default=None, description="For a correction: the exact memory text it supersedes."
     )
-    evidence: str = Field(min_length=1, description="Which session, and what was said.")
+    evidence: Text = Field(min_length=1, description="Which session, and what was said.")
 
     @field_validator("kind", mode="before")
     @classmethod
@@ -116,8 +117,11 @@ async def extract(
             failed |= dict.fromkeys(sessions, str(exc).split("\n", 1)[0])
             usage += exc.usage
             continue
+        except LLMError as exc:
+            exc.usage += usage  # that of the calls before it
+            raise
         found += [(sessions, f) for f in result.value.findings]
         usage += result.usage
     if failed and all(unit.episode_id in failed for batch in batches for unit in batch):
-        raise LLMError(f"no usable reply for any session: {next(iter(failed.values()))}")
+        raise LLMError(f"no usable reply for any session: {next(iter(failed.values()))}", usage)
     return ExtractResult(kept(), usage, calls, failed)

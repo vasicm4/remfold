@@ -14,11 +14,12 @@ nothing, and it cannot invent text the extract pass did not produce.
   marker), is skipped; one that only starts the same way is not.
 
 When the superseded text cannot be found, the finding is still added, and
-the consolidate pass resolves the contradiction this may leave.
+the consolidate pass resolves the contradiction this may leave. What a file
+refuses, being full or a folder, goes to `FALLBACK_PATH`.
 """
 
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 
 from remfold.core.chunking import chunk_markdown
 from remfold.core.files import InvalidPath, MemoryFile, normalize_path
@@ -26,9 +27,10 @@ from remfold.core.index import is_reserved
 from remfold.dream.extract import Finding
 from remfold.dream.ops import AddOp, Operation, UpdateOp
 
-WRITE_RULES_VERSION = "write_rules_v4"
+WRITE_RULES_VERSION = "write_rules_v5"
 MAX_REASON_CHARS = 500
 FALLBACK_PATH = "notes/unsorted.md"
+_EXTENSION = re.compile(r"\.[^\W\d][^\W_]*$")
 
 
 def _reason(finding: Finding) -> str:
@@ -36,11 +38,12 @@ def _reason(finding: Finding) -> str:
     return text if len(text) <= MAX_REASON_CHARS else text[: MAX_REASON_CHARS - 3] + "..."
 
 
-def target_path(raw: str) -> str:
-    """The finding's file as a memory path, with '.md' added when it has no extension."""
+def target_path(raw: str, known: Collection[str] = ()) -> str:
+    """The finding's file as a memory path, with '.md' added when it has no extension
+    ('release-1.2' has none) and is not one of the `known` files."""
     path = normalize_path(raw.strip().strip("`'\""))
-    if "." not in path.rsplit("/", 1)[-1]:
-        path += ".md"
+    if path not in known and not _EXTENSION.search(path):
+        path = normalize_path(path + ".md")
     return path
 
 
@@ -95,8 +98,10 @@ def findings_to_ops(findings: Sequence[Finding], memory: Sequence[MemoryFile]) -
     updates: list[Operation] = []
     adds: dict[str, list[Finding]] = {}
     for finding in findings:
+        if not re.search(r"\w", finding.statement):
+            continue  # says nothing, and must not replace something that does
         try:
-            path = target_path(finding.file)
+            path = target_path(finding.file, files)
         except InvalidPath:
             path = FALLBACK_PATH
         if is_reserved(path):
@@ -141,3 +146,21 @@ def findings_to_ops(findings: Sequence[Finding], memory: Sequence[MemoryFile]) -
         )
         ops.append(AddOp(op="add", path=path, content=content, reason=reason))
     return ops
+
+
+def fallback_op(refused: Sequence[AddOp | UpdateOp], paths: Collection[str]) -> AddOp | None:
+    """One operation that puts the text of those that their own files refused in
+    `FALLBACK_PATH`, given the `paths` that exist. None if that is what refused."""
+    entries = []
+    for op in refused:
+        if op.path == FALLBACK_PATH:
+            continue
+        if isinstance(op, UpdateOp):
+            entries.append(_entry(_MARKER.sub("", op.new_text)))
+        else:  # without the heading of a new file
+            entries.append(re.sub(r"\A# .*\n\n", "", op.content))
+    if not entries:
+        return None
+    title = "" if FALLBACK_PATH in paths else f"# {_title(FALLBACK_PATH)}\n\n"
+    reason = "; ".join(dict.fromkeys(op.reason for op in refused))[:MAX_REASON_CHARS]
+    return AddOp(op="add", path=FALLBACK_PATH, content=title + "\n".join(entries), reason=reason)

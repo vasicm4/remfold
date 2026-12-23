@@ -5,8 +5,10 @@ rollback | forget | export | recall | calibrate
 """
 
 import argparse
+import math
 import os
 import sys
+from collections.abc import Callable
 
 from remfold import __version__
 from remfold.banner import print_banner
@@ -18,9 +20,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", metavar="<command>")
 
     init = sub.add_parser("init", help="create or upgrade the database schema")
-    init.add_argument("--database-url", help="overrides REMFOLD_DATABASE_URL")
+    init.add_argument("--database-url", type=_given, help="overrides REMFOLD_DATABASE_URL")
     init.add_argument(
-        "--embedding-dim", type=int, help="overrides REMFOLD_EMBEDDING_DIM (first run only)"
+        "--embedding-dim",
+        type=_positive(int),
+        help="overrides REMFOLD_EMBEDDING_DIM (first run only)",
     )
     init.set_defaults(func=_cmd_init)
 
@@ -50,12 +54,12 @@ def build_parser() -> argparse.ArgumentParser:
     mcp.add_argument("--transport", choices=("stdio", "http"), default="stdio")
     mcp.add_argument("--host", default="127.0.0.1", help="for --transport http")
     mcp.add_argument("--port", type=int, default=8765, help="for --transport http")
-    mcp.add_argument("--namespace", help="whose memory; overrides REMFOLD_NAMESPACE")
+    _ns_arg(mcp)
     mcp.set_defaults(func=_cmd_mcp)
 
     hook = sub.add_parser("hook", help="Claude Code hooks (read the hook JSON on stdin)")
     hook.add_argument("event", choices=("session-start", "user-prompt", "turn-end", "session-end"))
-    hook.add_argument("--namespace", help="whose memory; overrides REMFOLD_NAMESPACE")
+    _ns_arg(hook)
     hook.add_argument(
         "--source", type=_given, help="the harness, if it is not Claude Code, such as codex"
     )
@@ -130,7 +134,10 @@ def build_parser() -> argparse.ArgumentParser:
     settle.add_argument("--approve", action="store_true", help="write its changes to memory")
     settle.add_argument("--discard", action="store_true", help="drop its changes")
     review.add_argument(
-        "--dream", metavar="ID", help="only if this is the dream that waits, not a later one"
+        "--dream",
+        type=_given,
+        metavar="ID",
+        help="only if this is the dream that waits, not a later one",
     )
     review.add_argument(
         "--redream",
@@ -141,7 +148,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     worker = sub.add_parser("worker", help="dream on a schedule (and close idle sessions)")
     worker.add_argument(
-        "--interval-hours", type=float, help="overrides REMFOLD_DREAM_INTERVAL_HOURS"
+        "--interval-hours", type=_positive(float), help="overrides REMFOLD_DREAM_INTERVAL_HOURS"
     )
     worker.add_argument("--once", action="store_true", help="one tick, then exit")
     worker.set_defaults(func=_cmd_worker)
@@ -150,7 +157,10 @@ def build_parser() -> argparse.ArgumentParser:
     _ns_arg(inspect)
     inspect.add_argument("path", nargs="?", help="a memory file: its text and history")
     inspect.add_argument(
-        "--dream", metavar="ID", help="one dream: its operations and reasons; 'last' for the latest"
+        "--dream",
+        type=_given,
+        metavar="ID",
+        help="one dream: its operations and reasons; 'last' for the latest",
     )
     inspect.set_defaults(func=_cmd_inspect)
 
@@ -181,7 +191,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     export = sub.add_parser("export", help="write memory out as markdown files")
     _ns_arg(export)
-    export.add_argument("--out", help="directory (default: ./remfold-export/<namespace>)")
+    export.add_argument(
+        "--out", type=_given, help="directory (default: ./remfold-export/<namespace>)"
+    )
     export.add_argument("--force", action="store_true", help="write into a non-empty directory")
     export.set_defaults(func=_cmd_export)
     return parser
@@ -193,6 +205,21 @@ def _given(value: str) -> str:
     if not value.strip():
         raise argparse.ArgumentTypeError("must not be empty")
     return value
+
+
+def _positive(kind: Callable[[str], float]) -> Callable[[str], float]:
+    """An option's number, more than 0: 0 would be taken for "not given"."""
+
+    def number(value: str) -> float:
+        try:
+            n = kind(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"not a number: {value!r}") from None
+        if not 0 < n < math.inf:
+            raise argparse.ArgumentTypeError("must be more than 0")
+        return n
+
+    return number
 
 
 def _ns_arg(parser: argparse.ArgumentParser) -> None:
@@ -247,12 +274,23 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 def _cmd_mcp(args: argparse.Namespace) -> int:
     import logging
 
+    import psycopg
+
+    from remfold.core.migrate import MigrationError
     from remfold.mcp_server import serve
 
     # stdout carries the stdio protocol: every log line must go to stderr.
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(name)s: %(message)s")
-    serve(_namespace(args), transport=args.transport, host=args.host, port=args.port)
-    return 0
+    try:
+        serve(_namespace(args), transport=args.transport, host=args.host, port=args.port)
+    except* (psycopg.Error, MigrationError) as group:
+        cause: BaseException = group
+        while isinstance(cause, BaseExceptionGroup):
+            cause = cause.exceptions[0]
+        failed = _fail("mcp", f"cannot open the memory: {cause}")
+    else:
+        failed = 0
+    return failed
 
 
 def _cmd_hook(args: argparse.Namespace) -> int:
@@ -340,6 +378,7 @@ def _run(command: str, coro) -> int:  # noqa: ANN001
 
     from remfold.core.episodes import EpisodeNotFound
     from remfold.core.files import MemoryFileError
+    from remfold.core.llm import LLMError
     from remfold.core.migrate import MigrationError
     from remfold.dream.review import NoProposal, StaleProposal
     from remfold.dream.rollback import RollbackConflict
@@ -361,9 +400,13 @@ def _run(command: str, coro) -> int:  # noqa: ANN001
         ExportError,
         MemoryFileError,
         MigrationError,
+        LLMError,
         ValueError,
+        OSError,
     ) as exc:
         return _fail(command, exc)
+    except psycopg.Error as exc:  # such as no right to a table
+        return _fail(command, f"the database refused: {exc}")
     except KeyboardInterrupt:
         return 130
 
@@ -428,6 +471,8 @@ def _cmd_dream(args: argparse.Namespace) -> int:
         return _run("dream", auto())
 
     async def go() -> int:
+        import psycopg
+
         from remfold.dream.review import changes_text, next_steps
         from remfold.inspect import report_summary
 
@@ -440,7 +485,16 @@ def _cmd_dream(args: argparse.Namespace) -> int:
                 print("No namespace has sessions waiting for a dream.")
             failed = False
             for ns in namespaces:
-                report = await memory.dream(ns, consolidate=args.consolidate, review=args.review)
+                try:
+                    report = await memory.dream(
+                        ns, consolidate=args.consolidate, review=args.review
+                    )
+                except Exception as exc:
+                    if not args.all or isinstance(exc, psycopg.OperationalError):
+                        raise
+                    _fail("dream", f"{ns}: {type(exc).__name__}: {exc}")  # the others go on
+                    failed = True
+                    continue
                 print(report_summary(report))
                 if report.run and report.run.status == "proposed":
                     print(f"\n{changes_text(report.changes)}\n\n{next_steps(report.run)}")
@@ -643,7 +697,10 @@ def _cmd_export(args: argparse.Namespace) -> int:
     from remfold.export import memory_items, write_tree
 
     ns = _namespace(args)
-    out = Path(args.out) if args.out else Path("remfold-export") / ns
+    exports = Path("remfold-export")
+    out = Path(args.out) if args.out else exports / ns
+    if not args.out and not out.resolve().is_relative_to(exports.resolve()):
+        return _fail("export", f"namespace {ns!r} is no folder name; say where with --out")
 
     async def go() -> list[tuple[str, str]]:
         memory = await _connect()
@@ -692,6 +749,19 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _call(args: argparse.Namespace) -> int:
+    """Run the command. Settings that are not valid are one line, not a traceback."""
+    try:
+        return args.func(args)
+    except ValueError as exc:
+        from pydantic import ValidationError
+        from pydantic_settings import SettingsError
+
+        if isinstance(exc, ValidationError | SettingsError):
+            return _fail(args.command, f"invalid settings: {exc}")
+        raise
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     try:
@@ -710,15 +780,15 @@ def main(argv: list[str] | None = None) -> int:
         "hook",
         "recall",
     ):  # started by other programs, which read their output
-        return args.func(args)
+        return _call(args)
 
     from remfold.update_check import start_check
 
     show_notice = start_check()
     if args.command == "worker":  # runs until stopped, so the end is too late
         show_notice()
-        return args.func(args)
-    code = args.func(args)
+        return _call(args)
+    code = _call(args)
     show_notice()
     return code
 

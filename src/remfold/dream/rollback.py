@@ -2,8 +2,10 @@
 
 The rollback is itself a set of new versions (changed_by='user', op
 'rollback' or 'delete'), so it can be inspected and undone in turn. It is
-all or nothing: if a file changed after the dream, nothing is rolled back
-unless `force` is set, which overwrites those later changes too.
+all or nothing: if a file no longer reads as the dream left it, nothing is
+rolled back unless `force` is set, which overwrites those later changes too.
+A later change that was itself undone does not count, so dreams can be rolled
+back one after the other, the newest first.
 """
 
 from dataclasses import dataclass, field
@@ -29,13 +31,14 @@ class RollbackResult:
 
 
 _TOUCHED = """
-SELECT v.file_id, f.path, min(v.version) AS first_v, max(v.version) AS last_v,
-       f.version AS live_v, f.deleted_at IS NOT NULL AS deleted,
+SELECT f.path, min(v.version) AS first_v,
        (SELECT content FROM file_versions p
-        WHERE p.file_id = v.file_id AND p.version = min(v.version) - 1) AS before
+        WHERE p.file_id = v.file_id AND p.version = min(v.version) - 1) AS before,
+       (SELECT content FROM file_versions p
+        WHERE p.file_id = v.file_id AND p.version = max(v.version)) AS after
 FROM file_versions v JOIN memory_files f ON f.id = v.file_id
 WHERE v.dream_run_id = %s AND f.namespace = %s
-GROUP BY v.file_id, f.path, f.version, f.deleted_at
+GROUP BY v.file_id, f.path
 ORDER BY min(v.id)
 """
 
@@ -63,27 +66,29 @@ async def rollback_dream(
             raise ValueError(f"dream {run_id} was already rolled back")
 
         touched = await (await conn.execute(_TOUCHED, (run_id, namespace))).fetchall()
+        live = {f.path: f.content for f in await batch.list_files()}
+        # `after` is empty where the dream removed the file.
         # Paths whose live file the dream created. A path it deleted and then
         # created again (a merge frees it, a later operation reuses it) was not
         # re-created after the dream: that new file is checked, and removed,
         # on its own row. Nor does the rollback touch a file the dream both
         # created and removed, so its path is free for others to use.
-        created = {row[1] for row in touched if row[2] == 1 and not row[5]}
+        created = {path for path, first_v, _before, after in touched if first_v == 1 and after}
         conflicts = []
-        for _fid, path, first_v, last_v, live_v, deleted, _before in touched:
-            if live_v != last_v:
+        for path, first_v, _before, after in touched:
+            if after and live.get(path) != after:
                 conflicts.append(path)
-            elif deleted and first_v > 1 and path not in created and await batch.exists(path):
+            elif not after and first_v > 1 and path not in created and path in live:
                 conflicts.append(f"{path} (re-created)")
         if conflicts and not force:
             raise RollbackConflict(conflicts)
 
         # Deletions first, so a path the dream freed can be restored.
-        for _fid, path, first_v, _last, _live, deleted, _before in touched:
-            if first_v == 1 and not deleted:  # the dream created it
+        for path, first_v, _before, after in touched:
+            if first_v == 1 and after and path in live:  # the dream created it
                 await batch.delete(path, reason=reason, changed_by=ChangedBy.USER)
                 result.removed.append(path)
-        for _fid, path, first_v, _last, _live, _deleted, before in touched:
+        for path, first_v, before, _after in touched:
             if first_v > 1 and before:
                 await batch.write(
                     path, before, reason=reason, changed_by=ChangedBy.USER, op=Op.ROLLBACK

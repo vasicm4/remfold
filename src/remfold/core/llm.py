@@ -7,17 +7,22 @@ swap models through settings alone. The defaults are local Ollama models.
 
 import asyncio
 import json
+import logging
 import os
 import random
 import re
+import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ValidationError
 
 from remfold.config import Settings, get_settings
 from remfold.core.cache import DiskCache, cache_key
+
+log = logging.getLogger("remfold.llm")
 
 # Stop LiteLLM fetching its model price list from the internet on import.
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
@@ -41,10 +46,6 @@ EMBED_PREFIXES: dict[str, tuple[str, str]] = {
 }
 
 
-class LLMError(RuntimeError):
-    pass
-
-
 @dataclass(frozen=True)
 class Usage:
     tokens_in: int = 0
@@ -54,13 +55,15 @@ class Usage:
         return Usage(self.tokens_in + other.tokens_in, self.tokens_out + other.tokens_out)
 
 
+class LLMError(RuntimeError):
+    def __init__(self, message: str, usage: Usage = Usage()) -> None:  # noqa: B008
+        super().__init__(message)
+        self.usage = usage  # what was spent all the same
+
+
 class InvalidReply(LLMError):
     """The model answered, but never with output that fits the schema. Unlike
     an outage, this says something about the request, not the model."""
-
-    def __init__(self, message: str, usage: Usage) -> None:
-        super().__init__(message)
-        self.usage = usage  # what the attempts cost
 
 
 @dataclass(frozen=True)
@@ -361,7 +364,9 @@ class LiteLLMChat:
                     continue
                 raise LLMError(f"chat call to {self.model} failed: {exc}") from exc
         usage = getattr(resp, "usage", None)
-        return resp.choices[0].message, Usage(
+        # A provider that filtered the reply may send no choice at all: an empty one.
+        nothing = SimpleNamespace(content="", tool_calls=None)
+        return resp.choices[0].message if resp.choices else nothing, Usage(
             getattr(usage, "prompt_tokens", 0) or 0, getattr(usage, "completion_tokens", 0) or 0
         )
 
@@ -501,7 +506,13 @@ class LiteLLMChat:
 
 
 def _cache(settings: Settings) -> DiskCache | None:
-    return DiskCache(settings.cache_dir) if settings.cache_dir else None
+    if not settings.cache_dir:
+        return None
+    try:
+        return DiskCache(settings.cache_dir)
+    except (OSError, sqlite3.Error) as exc:
+        log.warning("no cache of model replies in %s: %s", settings.cache_dir, exc)
+        return None
 
 
 def get_embedder(settings: Settings | None = None) -> LiteLLMEmbedder:

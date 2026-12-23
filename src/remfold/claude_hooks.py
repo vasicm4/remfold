@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Any
 
 from remfold.core.episodes import NewStep, Role, storable
 from remfold.dream.auto import start_if_due
-from remfold.plugins import cap_step
+from remfold.plugins import cap_step, is_typed
 from remfold.turns import TurnLog, reply_of, session_of
 
 if TYPE_CHECKING:
@@ -52,8 +52,6 @@ log = logging.getLogger("remfold.hooks")
 SOURCE = "claude-code"
 HOOK_DB_TIMEOUT = 5.0
 RECALL_TIMEOUT = 10.0  # the prompt waits for it
-# Text the harness adds to user messages that is not the user speaking.
-_HARNESS_PREFIXES = ("<command-name>", "<local-command-", "<command-message>")
 
 
 @dataclass(frozen=True)
@@ -105,8 +103,8 @@ def parse_transcript(lines: Iterable[str]) -> list[TranscriptStep]:
     """Steps from Claude Code transcript JSONL lines, in order.
 
     Keeps the main thread's user and assistant messages, tool calls and tool
-    results. Skips thinking, subagent (sidechain) and meta records, harness
-    bookkeeping, and lines that are not JSON.
+    results. Skips thinking, subagent (sidechain) and meta records, summaries of
+    a compacted session, harness bookkeeping, and lines that are not JSON.
     """
     steps: list[TranscriptStep] = []
     for line in lines:
@@ -118,31 +116,48 @@ def parse_transcript(lines: Iterable[str]) -> list[TranscriptStep]:
 
 
 def _steps_of(record: Any) -> list[TranscriptStep]:
-    if not isinstance(record, dict) or record.get("type") not in ("user", "assistant"):
+    if not isinstance(record, dict):
         return []
-    if record.get("isSidechain") or record.get("isMeta"):
+    # The summary of a compacted session is the model's, of what is logged already.
+    if any(record.get(k) for k in ("isSidechain", "isMeta", "isCompactSummary")):
         return []
-    message = record.get("message")
-    if not isinstance(message, dict):
+    if record.get("type") == "attachment":
+        found = _queued_steps(record.get("attachment"))
+    elif record.get("type") in ("user", "assistant") and isinstance(record.get("message"), dict):
+        content = record["message"].get("content")
+        found = _user_steps(content) if record["type"] == "user" else _assistant_steps(content)
+    else:
         return []
-    content = message.get("content")
-    found = _user_steps(content) if record["type"] == "user" else _assistant_steps(content)
     at = _time_of(record)
     return [replace(step, at=at) for step in found]
 
 
+def _queued_steps(attachment: Any) -> list[TranscriptStep]:
+    """A prompt typed while the agent was working. The transcript has it only
+    like this, and in the same way what other agents and tasks sent."""
+    if not isinstance(attachment, dict) or attachment.get("type") != "queued_command":
+        return []
+    origin = attachment.get("origin")
+    sender = origin.get("kind") if isinstance(origin, dict) else None
+    if (
+        attachment.get("commandMode", "prompt") != "prompt"
+        or attachment.get("isMeta")
+        or sender not in (None, "human")
+    ):
+        return []
+    return _user_steps(attachment.get("prompt"))
+
+
 def _user_steps(content: Any) -> list[TranscriptStep]:
     if isinstance(content, str):
-        if content.lstrip().startswith(_HARNESS_PREFIXES):
-            return []
-        return [TranscriptStep(Role.USER, content)]
+        return [TranscriptStep(Role.USER, content)] if is_typed(content) else []
     out: list[TranscriptStep] = []
     for block in content if isinstance(content, list) else []:
         if not isinstance(block, dict):
             continue
         if block.get("type") == "text":
             text = str(block.get("text", ""))
-            if not text.lstrip().startswith(_HARNESS_PREFIXES):
+            if is_typed(text):
                 out.append(TranscriptStep(Role.USER, text))
         elif block.get("type") == "tool_result":
             meta: dict[str, Any] = {"call_id": block.get("tool_use_id")}
@@ -203,7 +218,7 @@ async def user_prompt(
     """The output of the hook before a prompt, or None if there is nothing to
     add. With a `source`, the prompt is logged too."""
     from remfold.config import get_settings
-    from remfold.recall import connect, is_typed, query_of, recall
+    from remfold.recall import connect, query_of, recall
 
     s = get_settings()
     prompt = payload.get("prompt")

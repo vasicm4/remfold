@@ -6,11 +6,14 @@ parameters is a miss. Values are stored as JSON.
 
 import hashlib
 import json
+import logging
 import sqlite3
 import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+log = logging.getLogger("remfold.cache")
 
 CACHE_FILE = "llm-cache.sqlite3"
 
@@ -31,14 +34,26 @@ class DiskCache:
         self._db.execute("CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT)")
 
     def get(self, key: str) -> Any | None:
-        with self._lock:
-            row = self._db.execute("SELECT value FROM cache WHERE key = ?", (key,)).fetchone()
-        return None if row is None else json.loads(row[0])
+        """The value stored for `key`, or None. A cache that can't be read is a miss."""
+        try:
+            with self._lock:
+                row = self._db.execute("SELECT value FROM cache WHERE key = ?", (key,)).fetchone()
+            return None if row is None else json.loads(row[0])
+        except (sqlite3.Error, ValueError) as exc:
+            log.warning("cannot read %s: %s", self.path, exc)
+            return None
 
     def set(self, key: str, value: Any) -> None:
+        """Store `value`. If that fails (the disk is full, or another process
+        holds the file) it is only not cached: the caller has its reply."""
         raw = json.dumps(value, ensure_ascii=False)
-        with self._lock:
-            self._db.execute("INSERT OR REPLACE INTO cache (key, value) VALUES (?, ?)", (key, raw))
+        try:
+            with self._lock:
+                self._db.execute(
+                    "INSERT OR REPLACE INTO cache (key, value) VALUES (?, ?)", (key, raw)
+                )
+        except (sqlite3.Error, UnicodeEncodeError) as exc:
+            log.warning("cannot write %s: %s", self.path, exc)
 
     def forget(self, contains: Callable[[Any], bool], *, dry_run: bool = False) -> int:
         """Delete the replies `contains` is true for, overwriting them on disk.

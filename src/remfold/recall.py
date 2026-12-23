@@ -34,7 +34,7 @@ from remfold.core.episodes import storable
 from remfold.core.query_embed import embed_query
 from remfold.core.redact import SecretRedactor
 from remfold.core.search import HNSW_SETTINGS
-from remfold.plugins import defuse
+from remfold.plugins import defuse, is_typed
 from remfold.projects import project_name, same_project
 from remfold.tools import one_line, step_label
 
@@ -54,12 +54,8 @@ MAX_STEPS = 12  # Claude Code cuts what a hook adds at 10,000 characters, Codex 
 MIN_PROMPT_WORDS = 3
 MIN_STEP_WORDS = 5  # "great, commit it" is close to many prompts, and helps none
 
-# What Claude Code itself sends as a prompt or stores as a user message.
-_NOT_THE_USER = (
-    "<task-notification", "<system-reminder", "<agent-message", "<local-command-",
-    "<command-name>", "<command-message>",
-)  # fmt: skip
-_SLASH_COMMAND = re.compile(r"\s*/[\w:-]+(?=\s|$)")
+# At the start only: "/tmp" further on is what the prompt is about.
+_SLASH_COMMAND = re.compile(r"\A\s*/[\w:-]+(?=\s|$)")
 # Chinese, Japanese and Korean don't put spaces between words: count characters.
 _CJK = "\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af"
 _WORD = re.compile(rf"[{_CJK}]|[^\W{_CJK}]+")
@@ -106,11 +102,6 @@ def known_cutoff(s: Settings, model: str | None = None) -> float:
     return least
 
 
-def is_typed(text: str) -> bool:
-    """Whether a prompt is the user's, not one the harness sent by itself."""
-    return not text.lstrip().startswith(_NOT_THE_USER)
-
-
 def says_something(text: str, words: int) -> bool:
     """Whether the user or the agent wrote this, in at least so many words."""
     return is_typed(text) and len(_WORD.findall(text)) >= words
@@ -120,7 +111,7 @@ def query_of(prompt: Any, *, redact: bool = True) -> str | None:
     """What to search for, or None if the prompt has nothing to search for."""
     if not isinstance(prompt, str):
         return None
-    text = _SLASH_COMMAND.sub("", prompt, count=1).strip()
+    text = _SLASH_COMMAND.sub("", prompt).strip()
     if not says_something(text, MIN_PROMPT_WORDS):
         return None
     text = storable(text)

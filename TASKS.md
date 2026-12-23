@@ -457,6 +457,30 @@ Known and left for later:
     - A failed dream is not tried again before the interval has passed.
     - No automatic dreams for a project whose `.env` names another database.
     - Nothing tells the user in the session that a dream ran or failed; `remfold doctor` does.
+- [x] **T43 Fix the bugs from the Dec 23 hunt:** all of `src/`, T38–T42 most of all · ← T42
+  - Done when every bug found has a test that failed before its fix (`tests/test_bug_hunt.py`)
+  - Lost or wrong memory:
+    - A prompt typed while Claude Code was working was never logged: its transcript has it only as a `queued_command` attachment. The summary of a compacted session, and notices of background tasks, were logged as the user's words. Sessions logged already stay as they are.
+    - Recall took the first `/word` anywhere for a slash command, so "never write in /tmp" was searched for without "/tmp".
+    - Split and merge took "May 1" for kept when the text said "May 12".
+    - A finding that its file refused (full, or a path that is a folder) was lost, and its session not read again. It now goes to `notes/unsorted.md`. A blank correction no longer replaces a fact, and "release-1.2" gets its ".md" (write rules v5).
+    - A NUL in the dream model's reply failed the whole dream, every time.
+    - A paragraph added to a file joined the entry above it in search, and a code block that starts on a list item swallowed the rest of the file.
+    - `forget` dropped the mark that tells whether a transcript was rewritten.
+  - Failures that should not have been:
+    - Dreams could not be rolled back one after the other without `--force`. What counts now is whether the files read as the dream left them.
+    - A cache folder that can't be written, or a damaged or locked cache, broke every command. Remfold now goes on without it.
+    - A tool result that is no JSON raised in the agent (`MemoryPlugin`), a NUL in a tool's arguments raised instead of returning an error, and a model reply with no choices failed the whole dream.
+    - A session with nothing in it cost a model call, and the tokens of failed calls were not counted.
+  - Command line:
+    - An empty or zero option was ignored: `review --approve --dream "$ID"` approved whichever dream waited, and `mcp --namespace ""` served the default memory. Both are refused now.
+    - `export` wrote outside its folder for a namespace such as `../x`. `dream --all` stopped at the first namespace that failed.
+    - Tracebacks for invalid settings, a model or database that is down, and an export to a file.
+  - Tests: importing LiteLLM loads the `.env` above the virtual environment, so on a machine that has one, six tests ran with its settings and failed.
+  - Not fixed:
+    - 20 sessions in a row that never get a usable reply would keep automatic dreams from the newer ones (50 for `remfold dream`), since the oldest are read first and tried again each time.
+    - A dream that was killed can only be rolled back once another dream has started.
+    - With the database down, `remfold mcp` prints why at once but only exits when its client writes or closes its input.
 
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 
