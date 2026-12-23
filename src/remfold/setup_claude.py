@@ -438,6 +438,11 @@ def settings_to_save(
         elif value != getattr(defaults, field):
             shown = "" if value is None else str(value)
             wanted[field] = shown.lower() if isinstance(value, bool) else shown
+    if "auto_dream" not in saved and "auto_dream" not in server:
+        # On, unless told otherwise. Not by default: those who set up Remfold
+        # before there was this did not agree to the model calls.
+        off = "auto_dream" in current.model_fields_set and not current.auto_dream
+        wanted["auto_dream"] = "false" if off else "true"
     new = {f"REMFOLD_{k.upper()}": v for k, v in wanted.items() if k not in saved}
 
     lines = ""
@@ -608,7 +613,14 @@ def apply_settings(
         print(f"  and in the MCP server's own settings (`{program} mcp get remfold`).")
     if saved.api_keys:
         print(f"Note: {', '.join(saved.api_keys)} is only in this folder's .env, and not copied.")
-        print(f"  Add it to {saved.path} if the embedding model or `remfold worker` needs it.")
+        print(f"  Add it to {saved.path} if the embedding or the dream model needs it.")
+    if saved.in_use.auto_dream:
+        hours = f"{saved.in_use.dream_interval_hours:g}"
+        print(f"Dreaming: by itself after a session, at most every {hours} hours. Your sessions")
+        print(f"  are sent to {saved.in_use.dream_model} for it. To turn it off, set")
+        print(f"  REMFOLD_AUTO_DREAM=false in {saved.path}")
+    else:
+        print("Dreaming: only when you run `remfold dream` or `remfold worker`")
 
 
 def setup(scope: Scope, *, namespace: str | None = None, dry_run: bool = False) -> None:
@@ -661,7 +673,7 @@ def setup(scope: Scope, *, namespace: str | None = None, dry_run: bool = False) 
         print("\nRestart Claude Code to use it. Next:")
         print("  remfold doctor      check that everything works")
         print("  remfold backfill    log your earlier Claude Code sessions")
-        print("  remfold worker      keep this running to dream every few hours")
+        print("  remfold dream       fold the sessions so far into memory now")
 
 
 def remove(scope: Scope, *, namespace: str | None = None, dry_run: bool = False) -> None:

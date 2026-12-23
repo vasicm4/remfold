@@ -638,6 +638,47 @@ def test_doctor_checks_recall(
     assert "UserPromptSubmit" in json.loads(hooks_file(home).read_text())["hooks"]
 
 
+def test_setup_turns_automatic_dreaming_on(
+    home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("REMFOLD_DREAM_MODEL", "mistral/m")
+    assert main(["setup", "claude-code", "--dry-run"]) == 0
+    assert "REMFOLD_AUTO_DREAM" in capsys.readouterr().out and not user_env_file().exists()
+    assert main(["setup", "claude-code"]) == 0
+    out = capsys.readouterr().out
+    assert "are sent to mistral/m" in out and "every 6 hours" in out
+    assert "REMFOLD_AUTO_DREAM=true" in user_env_file().read_text()
+    # What was chosen stays, whatever is set now.
+    text = user_env_file().read_text().replace("AUTO_DREAM=true", "AUTO_DREAM=false")
+    user_env_file().write_text(text)
+    get_settings.cache_clear()
+    assert main(["setup", "claude-code"]) == 0
+    assert user_env_file().read_text() == text
+    assert "Dreaming: only when you run" in capsys.readouterr().out
+
+
+def test_setup_without_automatic_dreaming(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REMFOLD_AUTO_DREAM", "false")
+    assert main(["setup", "claude-code"]) == 0
+    assert "REMFOLD_AUTO_DREAM=false" in user_env_file().read_text()
+
+
+def test_doctor_says_how_to_dream(
+    home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import psycopg
+
+    assert main(["setup", "claude-code"]) == 0
+    with psycopg.connect(os.environ["REMFOLD_DATABASE_URL"], autocommit=True) as conn:
+        conn.execute("INSERT INTO episodes (namespace, ended_at) VALUES ('default', now())")
+    for on, fix in (("true", "The hooks should have started one"), ("false", "has the hooks do")):
+        monkeypatch.setenv("REMFOLD_AUTO_DREAM", on)
+        get_settings.cache_clear()
+        capsys.readouterr()
+        main(["doctor", "--no-models"])
+        assert fix in capsys.readouterr().out
+
+
 def test_doctor_without_a_database(
     home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

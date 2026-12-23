@@ -445,6 +445,19 @@ Known and left for later:
     - The saved cutoff is not tied to the embedding model it was measured with.
     - Not run on a real user's memory, or with a local model.
 
+- [x] **T42 Automatic dreaming:** sessions become memory without `remfold worker` or a command · ← T39
+  - Done when a finished Claude Code session is dreamed with nothing else running, and the session does not wait for it
+  - Notes:
+    - `src/remfold/dream/auto.py`: the session-end and session-start hooks look with one query whether a dream is due, and start `remfold dream --auto` as a process of its own. Due: sessions wait, no proposal does, and the last dream (failed ones too) is `REMFOLD_DREAM_INTERVAL_HOURS` ago.
+    - A lock of its own makes all but one of several processes stop before they load LiteLLM. At most 20 sessions each.
+    - Off by default, and turned on by `remfold setup`, which names the model: an upgrade alone must not start paid calls.
+    - A project's `.env` does not count for it. A cloned repository could name a server there, and be sent the sessions of other projects. The process runs in the user's settings folder, and with `-P`, so that no module is imported from the project.
+  - Checked with the real Claude Code and Mistral Small 4: a decision told to one session was in a memory file 4 seconds after it ended, and the next session answered from memory. No worker ran.
+  - Known limits:
+    - A failed dream is not tried again before the interval has passed.
+    - No automatic dreams for a project whose `.env` names another database.
+    - Nothing tells the user in the session that a dream ran or failed; `remfold doctor` does.
+
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 
 ## Gaps found in the original plan

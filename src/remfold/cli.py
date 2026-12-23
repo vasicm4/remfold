@@ -119,6 +119,9 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         help="only propose the changes, for `remfold review`; overrides REMFOLD_DREAM_REVIEW",
     )
+    dream.add_argument(
+        "--auto", action="store_true", help="only if one is due; the hooks run this by themselves"
+    )
     dream.set_defaults(func=_cmd_dream)
 
     review = sub.add_parser("review", help="show the dream waiting for approval, or settle it")
@@ -409,6 +412,21 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
 
 
 def _cmd_dream(args: argparse.Namespace) -> int:
+    if args.auto:
+        if args.all or args.consolidate is not None or args.review is not None:
+            return _fail("dream", "--auto goes with --namespace only")
+
+        async def auto() -> int:
+            from remfold.config import get_settings
+            from remfold.dream.auto import dream_if_due
+
+            ns = _namespace(args)
+            ok, what = await dream_if_due(get_settings(), ns)
+            print(f"{ns}: {what}")
+            return 0 if ok else 1
+
+        return _run("dream", auto())
+
     async def go() -> int:
         from remfold.dream.review import changes_text, next_steps
         from remfold.inspect import report_summary

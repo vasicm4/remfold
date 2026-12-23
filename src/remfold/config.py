@@ -130,8 +130,14 @@ class Settings(BaseSettings):
     """Seconds before an embedding call is abandoned. Kept short because the
     embedding worker holds row locks while it waits."""
 
+    auto_dream: bool = False
+    """Let the hooks of Claude Code and other harnesses start a dream when a
+    session ends (or starts), if sessions wait and the last dream is
+    dream_interval_hours ago. `remfold setup` turns it on."""
+
     dream_interval_hours: float = Field(default=6.0, gt=0)
-    """How often the scheduled worker dreams."""
+    """How often the scheduled worker dreams, and the least time between two
+    dreams that the hooks start."""
 
     episode_idle_hours: float = Field(default=12.0, gt=0)
     """The worker closes sessions with no new step for this long (an agent that
