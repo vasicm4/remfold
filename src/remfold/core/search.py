@@ -132,7 +132,7 @@ LIMIT %(limit)s
 # Older versions reject that setting, so it is set by extension version. (Asking
 # the server whether the setting exists fails in a fresh session, before the
 # library is loaded.)
-_HNSW_SETTINGS = """
+HNSW_SETTINGS = """
 SELECT set_config('hnsw.ef_search', %s, true),
        (SELECT set_config('hnsw.iterative_scan', 'strict_order', true)
         FROM pg_extension
@@ -229,7 +229,7 @@ class Searcher:
             "limit": k,
         }
         async with self.pool.connection() as conn, conn.transaction():
-            await conn.execute(_HNSW_SETTINGS, (str(max(40, params["n"])),))
+            await conn.execute(HNSW_SETTINGS, (str(max(40, params["n"])),))
             cur = conn.cursor(row_factory=dict_row)
             await cur.execute(_search_sql(scope), params)
             return [_hit(row) for row in await cur.fetchall()]

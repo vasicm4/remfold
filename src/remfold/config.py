@@ -101,6 +101,15 @@ class Settings(BaseSettings):
     """Mask API keys, tokens and passwords in session steps before they are
     stored. They are recognised by their shape, so an unusual one can slip by."""
 
+    recall_steps: int = Field(default=5, ge=0, le=12)
+    """Most messages of earlier sessions that the Claude Code hook adds to a
+    prompt they are relevant to. 0 turns that off."""
+
+    recall_min_similarity: float | None = Field(default=None, ge=-1, le=1)
+    """How similar to the prompt (cosine) such a message has to be. None uses
+    the value measured for the embedding model; a model without one recalls
+    nothing until this is set."""
+
     update_check: bool = True
     """Ask PyPI, at most once a day, whether a newer Remfold is out, and say so
     after a command run in a terminal. The date is kept in cache_dir, so turning
@@ -136,6 +145,11 @@ class Settings(BaseSettings):
     dream_memory_chars: int = Field(default=20_000, ge=0)
     """Most characters of existing memory files shown to the dream model in
     full; files past it are listed by path and summary only."""
+
+    @field_validator("recall_min_similarity", mode="before")
+    @classmethod
+    def _empty_means_default(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
 
     @field_validator("cache_dir", mode="before")
     @classmethod

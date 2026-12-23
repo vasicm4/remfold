@@ -51,9 +51,10 @@ summary does, prompt caches stay warm between sessions.
 `update_memory` and `delete_memory` have one Pydantic schema each, shared by
 the MCP server and the SDK adapters (LangGraph, OpenAI Agents SDK, Claude Agent
 SDK). An MCP server can only answer tool calls; it can't log a session or put
-the index in the prompt. So for Claude Code, Remfold adds two hooks:
-`SessionStart` injects the memory prompt, and `SessionEnd` logs the transcript
-as an episode.
+the index in the prompt. So for Claude Code, Remfold adds three hooks:
+`SessionStart` injects the memory prompt, `UserPromptSubmit` adds what earlier
+sessions said about a prompt, and `SessionEnd` logs the transcript as an
+episode.
 
 **Dreaming in three passes.**
 

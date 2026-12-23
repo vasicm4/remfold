@@ -1,7 +1,7 @@
 """`remfold setup claude-code`: connect Remfold to Claude Code in one command.
 
 It creates the tables, saves the settings where the hooks can find them, adds
-the MCP server and merges the two hooks into Claude Code's settings. It can be
+the MCP server and merges the hooks into Claude Code's settings. It can be
 run again: what is right already is left alone, and nothing that is not
 Remfold's is changed.
 """
@@ -17,7 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -31,7 +31,11 @@ if TYPE_CHECKING:
 Scope = Literal["user", "local"]
 SERVER = "remfold"
 # Seconds Claude Code waits for each hook. The end of a session logs all of it.
-HOOKS = {"SessionStart": ("session-start", 15), "SessionEnd": ("session-end", 60)}
+HOOKS = {
+    "SessionStart": ("session-start", 15),
+    "UserPromptSubmit": ("user-prompt", 15),
+    "SessionEnd": ("session-end", 60),
+}
 CLAUDE_TIMEOUT = 60
 
 
@@ -157,7 +161,7 @@ def join_command(command: list[str]) -> str:
 
 @dataclass(frozen=True)
 class HookCall:
-    """A hook's command that calls `remfold hook session-...`."""
+    """A hook's command that calls `remfold hook <event>`."""
 
     command: str
     event: str
@@ -535,6 +539,11 @@ def _set_server(
     print(f"MCP server: {'updated' if old else 'added'}")
 
 
+def _listed(names: Iterable[str]) -> str:
+    *first, last = names
+    return f"{', '.join(first)} and {last}" if first else last
+
+
 def _update_hooks(
     path: Path, change: Callable[[dict[str, Any]], dict[str, Any]], what: str, dry_run: bool
 ) -> None:
@@ -544,7 +553,7 @@ def _update_hooks(
     if new == old:
         print(f"Hooks: nothing to change in {path}")
     elif dry_run:
-        print(f"Would {what} the SessionStart and SessionEnd hooks in {path}")
+        print(f"Would {what} the {_listed(HOOKS)} hooks in {path}")
     else:
         backup = write_json(path, new)
         copy = f" (the old file is {backup.name})" if backup else ""

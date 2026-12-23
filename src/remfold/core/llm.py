@@ -190,6 +190,11 @@ def _prefixes(model: str) -> tuple[str, str]:
     return EMBED_PREFIXES.get(name, ("", ""))
 
 
+def query_text(model: str, text: str) -> str:
+    """`text` as `model` wants a search query."""
+    return _prefixes(model)[1] + text
+
+
 def _vector(item: Any) -> list[float]:
     return list(item["embedding"] if isinstance(item, dict) else item.embedding)
 

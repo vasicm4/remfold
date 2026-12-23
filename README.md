@@ -181,7 +181,7 @@ remfold doctor                          # checks the database, the models, the s
 ```
 
 Without an install, `uvx remfold setup claude-code` works too. Setup creates the tables, adds the
-MCP server, and adds two hooks to `~/.claude/settings.json`, keeping everything else in it and a
+MCP server, and adds three hooks to `~/.claude/settings.json`, keeping everything else in it and a
 backup. It can be run again, for example after moving the clone. `--namespace` picks whose memory
 to use, `--scope local` connects only the current folder, and `--remove` disconnects again. A hook
 of yours that does more than call Remfold is left as it is.
@@ -207,6 +207,8 @@ An MCP server only answers tool calls. The hooks do the rest:
 
 - `remfold hook session-start` adds the usage instructions and the
   `memory.md` index to the session's context.
+- `remfold hook user-prompt` adds what earlier sessions said about the prompt
+  you just wrote. See [Automatic recall](#automatic-recall).
 - `remfold hook session-end` logs the transcript as an episode. A resumed
   session only logs its new lines.
 
@@ -226,6 +228,23 @@ since what is logged already is skipped from then on.
 
 Hooks never block Claude Code: if the database is down they print a warning
 and exit 0.
+
+### Automatic recall
+
+Before Claude answers a prompt, Remfold searches earlier sessions for it and adds up to five
+messages, with their dates, if they are close enough. Most prompts get nothing. If you set Remfold
+up before this existed, run `remfold setup claude-code` again to get the hook.
+
+- Only what you and the agent wrote is recalled, not tool output, and nothing twice in a session
+  (until it is compacted). Very short prompts are not searched for.
+- It delays each prompt by about half a second to a second. With the database or the embedding
+  model down, the prompt goes through without it.
+- The prompt is sent to your embedding model, with secrets masked. That is local with the defaults.
+- What counts as close enough depends on the embedding model. It is built in for
+  `nomic-embed-text` (0.65) and `mistral-embed` (0.74); with any other model nothing is recalled
+  until you set `REMFOLD_RECALL_MIN_SIMILARITY` (a cosine similarity). Raise it if what is added
+  is off the point, lower it if too little is.
+- `REMFOLD_RECALL_STEPS` is the most messages to add (default 5, at most 12); 0 turns recall off.
 
 ## Dreaming
 

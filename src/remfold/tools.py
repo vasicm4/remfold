@@ -175,8 +175,13 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + f" [... {len(text) - limit} more]"
 
 
-def _one_line(text: str, limit: int = SNIPPET_CHARS) -> str:
+def one_line(text: str, limit: int = SNIPPET_CHARS) -> str:
     return _clip(" ".join(text.split()), limit)
+
+
+def step_label(episode_id: UUID, seq: int, role: str, when: str) -> str:
+    """Where a step is from. Recall also finds it by this in a transcript."""
+    return f"[session {episode_id}, step {seq}, {role}, {when}]"
 
 
 def format_hits(query: str, hits: list[ChunkHit | StepHit]) -> str:
@@ -188,13 +193,11 @@ def format_hits(query: str, hits: list[ChunkHit | StepHit]) -> str:
             where = f"{hit.path}:{hit.line_start}" + (
                 f"-{hit.line_end}" if hit.line_end != hit.line_start else ""
             )
-            lines.append(f"{n}. [file {where}] {_one_line(hit.text)}")
+            lines.append(f"{n}. [file {where}] {one_line(hit.text)}")
         else:
             when = hit.created_at.astimezone(UTC).date().isoformat()
-            lines.append(
-                f"{n}. [session {hit.episode_id}, step {hit.seq}, {hit.role.value}, {when}] "
-                f"{_one_line(hit.content)}"
-            )
+            label = step_label(hit.episode_id, hit.seq, hit.role.value, when)
+            lines.append(f"{n}. {label} {one_line(hit.content)}")
     return "\n".join(lines)
 
 
