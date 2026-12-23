@@ -51,7 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
     mcp.set_defaults(func=_cmd_mcp)
 
     hook = sub.add_parser("hook", help="Claude Code hooks (read the hook JSON on stdin)")
-    hook.add_argument("event", choices=("session-start", "session-end"))
+    hook.add_argument("event", choices=("session-start", "user-prompt", "session-end"))
     hook.add_argument("--namespace", help="whose memory; overrides REMFOLD_NAMESPACE")
     hook.set_defaults(func=_cmd_hook)
 
@@ -588,7 +588,13 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        # From a hook, Claude Code takes 2 for "reject what the user typed".
+        if exc.code == 2 and (sys.argv[1:] if argv is None else argv)[:1] == ["hook"]:
+            return 1
+        raise
     if args.command is None:
         print_banner(sys.stdout)
         parser.print_help()

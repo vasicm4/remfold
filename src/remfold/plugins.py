@@ -49,7 +49,7 @@ wrong or stale with update_memory or delete_memory."""
 DEFAULT_INLINE_CHARS = 2000
 
 
-def _defuse(text: str, *tags: str) -> str:
+def defuse(text: str, *tags: str) -> str:
     for tag in tags:
         text = text.replace(f"</{tag}>", f"<\\/{tag}>")
     return text
@@ -62,10 +62,10 @@ def render_memory_prompt(index: str, files: Sequence[tuple[str, str]] = ()) -> s
     Memory text cannot close a tag early: a literal closing tag in it is defused.
     """
     tags = ("memory_index", "memory_files")
-    body = _defuse(index.strip(), *tags)
+    body = defuse(index.strip(), *tags)
     out = f"{MEMORY_INSTRUCTIONS}\n\n<memory_index>\n{body}\n</memory_index>\n"
     if files:
-        parts = [f"## {path}\n\n{_defuse(content.strip(), *tags)}" for path, content in files]
+        parts = [f"## {path}\n\n{defuse(content.strip(), *tags)}" for path, content in files]
         out += "\n<memory_files>\n" + "\n\n".join(parts) + "\n</memory_files>\n"
     return out
 

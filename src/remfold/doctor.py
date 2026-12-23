@@ -23,6 +23,7 @@ import psycopg
 from remfold.config import Settings, env_files, get_settings, readable, user_env_file
 from remfold.core.db import database_name
 from remfold.dream.review import ns_option
+from remfold.recall import cutoff
 from remfold.setup_claude import (
     HOOKS,
     SetupError,
@@ -335,13 +336,23 @@ def check_claude_code(s: Settings, namespace: str) -> Iterator[Check]:
     label = "Claude Code hooks"
     names = {name: event for event, (name, _) in HOOKS.items()}
     missing = [event for name, event in names.items() if name not in {c.event for c in calls}]
-    if missing:
+    without = {
+        "SessionStart": "sessions are not given their memory",
+        "UserPromptSubmit": "prompts are not given what earlier sessions said about them",
+        "SessionEnd": "sessions are not logged",
+    }
+    if len(missing) == len(names):
+        yield Check("warn", label, "none, so sessions are neither logged nor given memory", fix)
+    else:
+        for event in missing:
+            yield Check("warn", label, f"no {event} hook, so {without[event]}", fix)
+    recalls = "UserPromptSubmit" not in missing and s.recall_steps > 0
+    if recalls and cutoff(s) is None:
         yield Check(
             "warn",
-            label,
-            f"no {' or '.join(missing)} hook, so sessions are not "
-            + ("logged" if "SessionEnd" in missing else "given their memory"),
-            fix,
+            "Recall",
+            f"nothing is recalled, since no cutoff is known for {s.embedding_model}",
+            "Set REMFOLD_RECALL_MIN_SIMILARITY, or REMFOLD_RECALL_STEPS=0 to do without.",
         )
     if calls and any(data.get("disableAllHooks") is True for data in settings):
         yield Check("fail", label, "all hooks are turned off", "Take out `disableAllHooks`.")

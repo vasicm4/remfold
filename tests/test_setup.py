@@ -619,6 +619,25 @@ def test_doctor_finds_what_is_broken(
     assert "/gone/remfold was not found" in out
 
 
+def test_doctor_checks_recall(
+    home: Path, models: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["setup", "claude-code"]) == 0
+    monkeypatch.setenv("REMFOLD_EMBEDDING_MODEL", "voyage/voyage-9")
+    get_settings.cache_clear()
+    main(["doctor", "--no-models"])
+    assert "warn Recall: nothing is recalled" in capsys.readouterr().out
+    # Hooks from before there was recall.
+    settings = json.loads(hooks_file(home).read_text())
+    del settings["hooks"]["UserPromptSubmit"]
+    hooks_file(home).write_text(json.dumps(settings))
+    main(["doctor", "--no-models"])
+    out = capsys.readouterr().out
+    assert "no UserPromptSubmit hook, so prompts are not given" in out and "Recall:" not in out
+    assert main(["setup", "claude-code"]) == 0
+    assert "UserPromptSubmit" in json.loads(hooks_file(home).read_text())["hooks"]
+
+
 def test_doctor_without_a_database(
     home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -391,6 +391,23 @@ Known and left for later:
     - `doctor` crashed on most odd files and damaged databases, passed hooks that were turned off, and failed ones that use `$HOME` or `~`.
   - Not changed: both scopes at once run both hooks; setup only points it out. An HTTP server is left alone, since setup can't know whose memory it serves.
 
+- [x] **T38 Automatic recall:** add what earlier sessions said about a prompt, before Claude Code answers it · ← T35
+  - Done when a related prompt gets the message, an unrelated one gets nothing, and no failure delays or blocks a prompt
+  - Why: the benchmark's best setup (77.8%) puts episodic hits in every prompt; memory files alone get 63.9%. In Claude Code that search only ran if the agent chose to.
+  - Notes:
+    - `src/remfold/recall.py`, the `UserPromptSubmit` hook `remfold hook user-prompt`, `REMFOLD_RECALL_STEPS` and `REMFOLD_RECALL_MIN_SIMILARITY`. `setup` adds the hook, `doctor` checks it. No migration.
+    - The cutoff is an absolute similarity per embedding model. One relative to the spread of the namespace's own similarities did not tell related from unrelated prompts at all.
+    - mistral-embed: 0.74. Measured on LoCoMo (300 questions, 940 unrelated) and on 33 developer prompts written for it: 72% of the related ones find their message, 1 of 15 unrelated ones finds something. On LoCoMo alone it would have been 0.77, which finds 39% of the developer ones.
+    - Ranked by vector alone. With the cutoff, hybrid search does no better (recall at 5 on LoCoMo 0.62 and 0.59, at 10 0.68 and 0.69).
+    - Importing LiteLLM takes 3s, so `core/query_embed.py` asks Ollama, Mistral and OpenAI directly. Same vectors. The hook takes 0.6–0.85s with mistral-embed.
+    - One connection rather than the pool, which keeps trying for 5s when the database is down.
+    - Exit code 2 from this hook makes Claude Code reject the prompt, and argparse exits with 2. `remfold hook` now exits with 1 on wrong arguments.
+  - Checked with the real `claude` CLI: it answered from a message of an earlier session.
+  - Known limits:
+    - nomic-embed-text's 0.65 rests on 19 LoCoMo questions with cached vectors. It has not been measured on developer prompts.
+    - Remfold 0.1.5 and earlier exit with 2 on `hook user-prompt`. After a downgrade, take the hook out of the settings, or every prompt is rejected.
+    - Memory files are not searched, only sessions. The SDK adapters have no recall.
+
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 
 ## Gaps found in the original plan
