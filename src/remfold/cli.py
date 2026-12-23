@@ -5,6 +5,7 @@ rollback | forget | export
 """
 
 import argparse
+import os
 import sys
 
 from remfold import __version__
@@ -255,7 +256,7 @@ def _cmd_recall(args: argparse.Namespace) -> int:
 
     async def run() -> int:
         async with await connect(get_settings()) as conn:
-            text = await recall(conn, get_settings(), _namespace(args), prompt)
+            text = await recall(conn, get_settings(), _namespace(args), prompt, cwd=os.getcwd())
         if text:
             print(text)
         return 0

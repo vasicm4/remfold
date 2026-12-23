@@ -422,6 +422,18 @@ Known and left for later:
     - Qwen Code, Gemini CLI and Factory Droid follow their documentation and were not run. Droid does not give its hooks the reply.
     - `remfold backfill` reads only Claude Code's transcripts.
 
+- [x] **T40 Project-aware recall:** what was said in this project comes before what was said in others · ← T39
+  - Done when a prompt that two projects have an answer to gets the one of its own project
+  - Notes:
+    - `src/remfold/projects.py`: a project is a git repository, worktrees included (also deleted ones inside it). Without git, a folder and those below it, but not all of the home folder.
+    - No migration: episodes already have the `cwd`. Sessions without one count as this project's.
+    - Other projects are searched only if this one has nothing close enough, and their messages are labelled. `REMFOLD_RECALL_OTHER_PROJECTS=false` leaves them out.
+  - Measured with mistral-embed on 24 messages and 32 prompts written for this, in three projects: at 0.74, wrong-project messages fall from 0.78 a prompt to 0, the right ones stay at 83%, and wishes that hold everywhere stay at 71%. A higher cutoff for other projects lost more of those wishes and kept more of the noise.
+  - 48,000 messages in 3,000 sessions: 0.2 s at worst, when nearly all are from other projects.
+  - Known limits:
+    - A wish that holds everywhere is not recalled if this project has something close as well. Dreaming puts those in the memory files.
+    - A deleted worktree outside its repository counts as a project of its own.
+
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 
 ## Gaps found in the original plan

@@ -220,6 +220,7 @@ async def user_prompt(
             prompt,
             session_id=session_of(payload),
             transcript=payload.get("transcript_path"),
+            cwd=payload.get("cwd"),
         )
     return _context(payload, "UserPromptSubmit", text) if text else None
 
