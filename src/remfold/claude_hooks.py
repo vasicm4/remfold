@@ -1,4 +1,5 @@
-"""Claude Code hooks: the parts of memory an MCP server cannot do on its own.
+"""Hooks for Claude Code and other harnesses: the parts of memory an MCP server
+cannot do on its own.
 
 - `remfold hook session-start` (SessionStart): adds the memory prompt (usage
   instructions plus memory.md) to the session's context.
@@ -7,8 +8,15 @@
 - `remfold hook session-end` (SessionEnd): logs the session's transcript as an
   episode, so it can be searched and dreamed over.
 
-They read the hook's JSON from stdin. They never block or fail the Claude Code
-session: problems are reported on stderr and the exit code is always 0.
+- `remfold hook turn-end` (Stop): logs the agent's reply, with `--source`.
+
+They read the hook's JSON from stdin. They never block or fail the session:
+problems are reported on stderr and the exit code is always 0.
+
+`--source codex`, or any other name, is for harnesses that are not Claude Code:
+the session is logged turn by turn instead of from its transcript (see
+`remfold.turns`). The names of the fields and events are those most harnesses
+have taken over from Claude Code.
 
 A resumed session ends again later with a longer transcript. Each episode
 records how many transcript lines it covers, so only new lines are logged.
@@ -28,6 +36,7 @@ from typing import TYPE_CHECKING, Any
 
 from remfold.core.episodes import NewStep, Role, storable
 from remfold.plugins import cap_step
+from remfold.turns import TurnLog, reply_of, session_of
 
 if TYPE_CHECKING:
     from psycopg import AsyncConnection
@@ -179,38 +188,86 @@ async def session_start(namespace: str, payload: dict[str, Any]) -> dict[str, An
         prompt = await memory.memory_prompt(namespace)
     finally:
         await memory.close()
-    return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": prompt}}
+    return _context(payload, "SessionStart", prompt)
 
 
-async def user_prompt(namespace: str, payload: dict[str, Any]) -> dict[str, Any] | None:
-    """The UserPromptSubmit hook's output, or None if there is nothing to add."""
+async def user_prompt(
+    namespace: str, payload: dict[str, Any], source: str | None = None
+) -> dict[str, Any] | None:
+    """The output of the hook before a prompt, or None if there is nothing to
+    add. With a `source`, the prompt is logged too."""
     from remfold.config import get_settings
-    from remfold.recall import already_shown, cutoff, query_of, recall, render
+    from remfold.recall import connect, is_typed, query_of, recall
 
     s = get_settings()
-    query = query_of(payload.get("prompt"), redact=s.redact_secrets)
-    if query is None or s.recall_steps < 1:
+    prompt = payload.get("prompt")
+    if payload.get("agent_id") or not isinstance(prompt, str):  # a subagent's
         return None
-    if cutoff(s) is None:
-        raise ValueError(
-            f"no cutoff is known for {s.embedding_model}; set REMFOLD_RECALL_MIN_SIMILARITY"
-        )
-    async with asyncio.timeout(RECALL_TIMEOUT):
-        steps = await recall(
+    if not source and (query_of(prompt) is None or s.recall_steps < 1):
+        return None
+    async with asyncio.timeout(RECALL_TIMEOUT), await connect(s) as conn:
+        if source and is_typed(prompt):
+            try:
+                await _turn_log(conn, namespace, payload, source).add(
+                    Role.USER, prompt, payload.get("cwd")
+                )
+            except Exception as exc:  # recall may work all the same
+                print(f"remfold: the prompt was not logged: {exc}", file=sys.stderr)
+        text = await recall(
+            conn,
             s,
             namespace,
-            query,
-            session_id=str(payload.get("session_id") or ""),
-            shown=already_shown(payload.get("transcript_path")),
+            prompt,
+            session_id=session_of(payload),
+            transcript=payload.get("transcript_path"),
         )
-    if not steps:
-        return None
+    return _context(payload, "UserPromptSubmit", text) if text else None
+
+
+def _context(payload: dict[str, Any], event: str, text: str) -> dict[str, Any]:
+    """A hook's output that adds `text`. Harnesses call the events differently,
+    and want theirs back."""
+    name = payload.get("hook_event_name")
     return {
         "hookSpecificOutput": {
-            "hookEventName": "UserPromptSubmit",
-            "additionalContext": render(steps),
+            "hookEventName": name if isinstance(name, str) and name else event,
+            "additionalContext": text,
         }
     }
+
+
+def _turn_log(
+    conn: "AsyncConnection", namespace: str, payload: dict[str, Any], source: str
+) -> TurnLog:
+    from remfold.config import get_settings
+
+    session = session_of(payload)
+    if session is None:
+        raise ValueError("the hook was given no session_id")
+    return TurnLog(conn, namespace, source, session, redact_secrets=get_settings().redact_secrets)
+
+
+async def turn_end(namespace: str, payload: dict[str, Any], source: str) -> None:
+    """Log what the agent replied."""
+    from remfold.config import get_settings
+    from remfold.recall import connect
+
+    reply = reply_of(payload)
+    if reply is None or payload.get("agent_id"):
+        return
+    async with asyncio.timeout(RECALL_TIMEOUT), await connect(get_settings()) as conn:
+        await _turn_log(conn, namespace, payload, source).add(
+            Role.ASSISTANT, reply, payload.get("cwd")
+        )
+
+
+async def close_session(namespace: str, payload: dict[str, Any], source: str) -> None:
+    """End a session that was logged turn by turn."""
+    from remfold.config import get_settings
+    from remfold.recall import connect
+
+    async with asyncio.timeout(RECALL_TIMEOUT), await connect(get_settings()) as conn:
+        await _turn_log(conn, namespace, payload, source).close()
 
 
 def read_transcript(payload: dict[str, Any]) -> list[str] | None:
@@ -348,22 +405,32 @@ async def log_transcript(
     return len(steps)
 
 
-def run_hook(event: str, namespace: str | None, stdin: str) -> int:
+def run_hook(event: str, namespace: str | None, stdin: str, source: str | None = None) -> int:
     """Entry point for `remfold hook <event>`. Always returns 0. Without a
     `namespace`, the one from settings is used."""
+    source = None if source == SOURCE else source
     from remfold.config import get_settings
 
     try:
         payload = json.loads(stdin) if stdin.strip() else {}
-    except ValueError:
+    except (ValueError, RecursionError):
+        payload = {}
+    if not isinstance(payload, dict):
         payload = {}
     try:
         namespace = namespace or get_settings().namespace  # may raise: bad settings
         if event in ("session-start", "user-prompt"):
-            run = session_start if event == "session-start" else user_prompt
-            out = asyncio.run(run(namespace, payload))
+            if event == "session-start":
+                out = asyncio.run(session_start(namespace, payload))
+            else:
+                out = asyncio.run(user_prompt(namespace, payload, source))
             if out:
                 print(json.dumps(out))
+        elif event == "turn-end":
+            if source:  # else the transcript is logged at the end
+                asyncio.run(turn_end(namespace, payload, source))
+        elif event == "session-end" and source:
+            asyncio.run(close_session(namespace, payload, source))
         elif event == "session-end":
             lines = read_transcript(payload)
             if lines is None:

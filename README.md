@@ -231,7 +231,7 @@ and exit 0.
 
 ### Automatic recall
 
-Before Claude answers a prompt, Remfold searches earlier sessions for it and adds up to five
+Before the agent answers a prompt, Remfold searches earlier sessions for it and adds up to five
 messages, with their dates, if they are close enough. Most prompts get nothing. If you set Remfold
 up before this existed, run `remfold setup claude-code` again to get the hook.
 
@@ -245,6 +245,53 @@ up before this existed, run `remfold setup claude-code` again to get the hook.
   until you set `REMFOLD_RECALL_MIN_SIMILARITY` (a cosine similarity). Raise it if what is added
   is off the point, lower it if too little is.
 - `REMFOLD_RECALL_STEPS` is the most messages to add (default 5, at most 12); 0 turns recall off.
+
+## Use it from Codex and other harnesses
+
+```bash
+remfold setup codex                     # --dry-run, --namespace and --remove work here too
+```
+
+This adds the MCP server and four hooks to Codex. **Then start `codex`, enter `/hooks` and trust
+them:** until you do, Codex skips them without saying so. With the same namespace, Codex and Claude
+Code share one memory, so either recalls what you told the other.
+
+Many harnesses have taken over Claude Code's hooks, so the same four commands work in them. The
+MCP server (`remfold mcp`) works in any MCP client.
+
+| Harness | How to connect it | Logged | Checked |
+|---|---|---|---|
+| Claude Code | `remfold setup claude-code` | everything | with the real CLI |
+| Codex | `remfold setup codex` | prompts and replies | with the real CLI (0.180), against a stand-in for the model |
+| Qwen Code | [`qwen.json`](examples/hooks/qwen.json) into `~/.qwen/settings.json` | prompts, and replies if its `Stop` event has them | not run, from its docs |
+| Gemini CLI | [`gemini.json`](examples/hooks/gemini.json) into its `settings.json` | prompts and replies | not run, from its docs |
+| Factory Droid | [`droid.json`](examples/hooks/droid.json) as `~/.factory/hooks.json` | prompts only | not run, from its docs |
+| GitHub Copilot CLI | MCP server only: its prompt hook can't add anything | nothing | |
+
+For a harness that is not here, run these as its hooks, with the hook's JSON on stdin. `--source` is
+any name you give it; it turns on logging turn by turn, since only Claude Code's transcript can be
+read.
+
+| When | Command | Reads | Prints |
+|---|---|---|---|
+| a session starts | `remfold hook session-start --source=NAME` | | the memory prompt |
+| before a prompt | `remfold hook user-prompt --source=NAME` | `session_id`, `prompt` | what is recalled |
+| after a reply | `remfold hook turn-end --source=NAME` | `session_id`, `last_assistant_message` or `prompt_response` | |
+| a session ends | `remfold hook session-end --source=NAME` | `session_id` | |
+
+They print `{"hookSpecificOutput": {"hookEventName": ..., "additionalContext": ...}}`. If yours wants
+plain text, `remfold recall "the prompt"` prints just that, or nothing. Tool calls are not logged
+this way. A session whose end is never reported is closed by `remfold worker` when it is idle.
+
+In your own agent, a session of any adapter can recall too:
+
+```python
+context = await session.recall(text)  # "" if nothing is close enough
+messages = [("system", context)] if context else []
+result = await agent.ainvoke({"messages": [*messages, ("user", text)]})
+```
+
+Log the prompt without that context, or it is recalled again as if it had been said.
 
 ## Dreaming
 

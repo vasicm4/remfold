@@ -129,6 +129,11 @@ class ClaudeAgentSession:
             **kwargs,
         )
 
+    async def recall(self, prompt: str) -> str:
+        """What earlier sessions said about `prompt`, or an empty text. Put it
+        before the prompt in `query()`, and give `log_prompt` the prompt alone."""
+        return await self.plugin.recall(prompt)
+
     async def log_prompt(self, prompt: str) -> None:
         """Log the user's prompt (the message stream does not repeat it)."""
         await self.plugin.on_step(Role.USER, prompt)

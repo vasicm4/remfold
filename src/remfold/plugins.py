@@ -14,13 +14,18 @@ break the agent, unless `strict=True`.
 import asyncio
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from remfold.core.episodes import Episode, EpisodeClosed, EpisodeStore, Role, storable
 from remfold.core.files import FileStore
+
+if TYPE_CHECKING:
+    from remfold.recall import RecalledStep
+
+    RecallFn = Callable[..., Awaitable[list[RecalledStep]]]
 
 log = logging.getLogger("remfold.plugins")
 
@@ -119,6 +124,7 @@ class MemoryPlugin:
         strict: bool = False,
         max_step_chars: int = MAX_STEP_CHARS,
         inline_chars: int = DEFAULT_INLINE_CHARS,
+        recall: "RecallFn | None" = None,
     ) -> None:
         if not namespace or not namespace.strip():
             raise ValueError("namespace must be a non-empty string")
@@ -128,6 +134,9 @@ class MemoryPlugin:
         self.strict = strict
         self.max_step_chars = max_step_chars
         self.inline_chars = inline_chars
+        self._recall = recall
+        self._own: set[UUID] = set()  # this session's episodes
+        self._shown: set[tuple[UUID, int]] = set()  # what it has been reminded of
         self._episode_id: UUID | None = None
         self._metadata: dict[str, Any] = {}
         self._lock = asyncio.Lock()
@@ -166,10 +175,36 @@ class MemoryPlugin:
         None if the session has ended."""
         async with self._lock:
             if self._episode_id == closed:
+                self._own.add(closed)
                 metadata = self._metadata | {"continues": str(closed)}
                 episode = await self.episodes.open_episode(self.namespace, metadata)
                 self._episode_id = episode.id
             return self._episode_id
+
+    # ------------------------------------------------------------ before a prompt
+
+    async def recall(self, prompt: str) -> str:
+        """What earlier sessions said about `prompt`, as context to give the agent
+        with it; empty if nothing is close enough, or was given before in this
+        session. Add it as a system message or next to the prompt, but log the
+        prompt alone: what is logged with it would be recalled again."""
+        if self._recall is None:
+            return ""
+        from remfold.recall import render
+
+        if self._episode_id is not None:
+            self._own.add(self._episode_id)
+        try:
+            steps = await self._recall(
+                self.namespace, prompt, episodes=self._own, shown=self._shown
+            )
+        except Exception:
+            if self.strict:
+                raise
+            log.warning("could not recall anything for a prompt", exc_info=True)
+            return ""
+        self._shown |= {(step.episode_id, step.seq) for step in steps}
+        return render(steps) if steps else ""
 
     # ------------------------------------------------------------ step logger
 
@@ -216,6 +251,7 @@ class MemoryPlugin:
         """Close the episode. Returns it, or None if no session was running."""
         async with self._lock:
             episode_id, self._episode_id = self._episode_id, None
+            self._own, self._shown = set(), set()
         if episode_id is None:
             return None
         try:

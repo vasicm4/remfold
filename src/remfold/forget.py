@@ -34,12 +34,13 @@ from remfold.dream.runs import DreamRun
 
 MARKER = "[forgotten]"
 
-# What a forgotten session's row keeps. The Claude Code hook reads these to log
+# What a forgotten session's row keeps. The hooks read these, Claude Code's to log
 # only the new lines of a resumed session; without them it would log it all again.
 SESSION_KEYS = frozenset(
     {
         "source",
         "claude_session_id",
+        "session_id",
         "transcript_from",
         "transcript_lines",
         "logged_at",

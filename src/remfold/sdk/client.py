@@ -13,6 +13,7 @@ written through one is the same row the others read.
 import asyncio
 import logging
 import sqlite3
+from collections.abc import Collection
 from typing import Any
 from uuid import UUID
 
@@ -33,6 +34,7 @@ from remfold.dream.review import Review, approve, discard, review
 from remfold.dream.runs import DreamRun
 from remfold.forget import ForgetReport, Redactor, forget
 from remfold.plugins import DEFAULT_INLINE_CHARS, MemoryPlugin, build_memory_prompt
+from remfold.recall import RecalledStep, known_cutoff, nearest, query_of
 from remfold.tools import MemoryTools
 
 log = logging.getLogger("remfold")
@@ -114,11 +116,43 @@ class Remfold:
     def plugin(self, namespace: str, **kwargs: Any) -> MemoryPlugin:
         """Session hooks (memory prompt, step logger, session end) for `namespace`."""
         kwargs.setdefault("inline_chars", self.inline_chars)
+        kwargs.setdefault("recall", self.recall)
         return MemoryPlugin(namespace, episodes=self.episodes, files=self.files, **kwargs)
 
     async def memory_prompt(self, namespace: str) -> str:
         """Instructions, the memory.md index and short files in full, for a system prompt."""
         return await build_memory_prompt(self.files, namespace, self.inline_chars)
+
+    async def recall(
+        self,
+        namespace: str,
+        prompt: str,
+        *,
+        episodes: Collection[UUID] = (),
+        shown: Collection[tuple[UUID, int]] = (),
+    ) -> list[RecalledStep]:
+        """What earlier sessions said about `prompt`: only messages closer to it
+        than the cutoff, so often none. Leaves out `episodes` (the session that
+        asks) and the steps in `shown`. `remfold.recall.render` makes it text for
+        the agent. In a session, use `recall` of the plugin or the adapter.
+        """
+        s = self.settings
+        query = query_of(prompt, redact=s.redact_secrets)
+        if query is None or s.recall_steps < 1:
+            return []
+        least = known_cutoff(s, self.embedder.model)
+        [vector] = await self.embedder.embed([query], kind="query")
+        async with self.pool.connection() as conn:
+            return await nearest(
+                conn,
+                namespace,
+                query,
+                vector,
+                least,
+                s.recall_steps,
+                episodes=episodes,
+                shown=shown,
+            )
 
     def dreamer(self, chat: ChatModel | None = None) -> Dreamer:
         """A Dreamer on this runtime, with the dream model and limits from settings."""
