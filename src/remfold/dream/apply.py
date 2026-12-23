@@ -173,7 +173,9 @@ def _is_kept(entry: str, parts: Sequence[str]) -> bool:
     numbers and at least 70% of its content words across the parts. A split may
     reword an entry ('Atlas' -> 'Atlas Ingest') or spread it over two parts, but
     a changed date or amount is a lost fact."""
-    if any(entry in " ".join(part.split()) for part in parts):
+    # Whole words: 'May 1' is not in 'May 12'.
+    verbatim = re.compile(rf"(?<!\w){re.escape(entry)}(?!\w)")
+    if any(verbatim.search(" ".join(part.split())) for part in parts):
         return True
     entry, text = _MARKER.sub("", entry), " ".join(parts)
     if not _numbers(entry) <= _numbers(text):

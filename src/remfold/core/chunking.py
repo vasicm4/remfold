@@ -21,6 +21,7 @@ _LIST_ITEM = re.compile(r"^\s{0,3}([-*+]|\d{1,9}[.)])\s")
 # As in CommonMark, text after a backtick fence has no backticks: a line such
 # as "```uv sync```" is inline code, not a fence that never closes.
 _FENCE = re.compile(r"^\s{0,3}(`{3,}(?=[^`]*$)|~{3,})")
+_ITEM_FENCE = re.compile(r"^\s{0,3}(?:[-*+]|\d{1,9}[.)])\s+(`{3,}(?=[^`]*$)|~{3,})")
 _WORD = re.compile(r"\w")
 
 DEFAULT_MAX_CHARS = 1500
@@ -62,7 +63,7 @@ def chunk_markdown(content: str, *, max_chars: int = DEFAULT_MAX_CHARS) -> list[
                 in_fence = None
                 flush()
             continue
-        if fence := _FENCE.match(line):
+        if fence := _FENCE.match(line) or _ITEM_FENCE.match(line):
             flush()
             start, current, in_fence = number, [line], fence.group(1)
             continue

@@ -14,6 +14,8 @@ def write_tree(items: list[tuple[str, str]], out: Path, *, force: bool = False) 
     """Write (path, content) pairs under `out`. Refuses a non-empty directory
     unless `force`, and any path that would land outside `out`."""
     out = out.resolve()
+    if out.exists() and not out.is_dir():
+        raise ExportError(f"{out} is not a directory")
     if out.exists() and any(out.iterdir()) and not force:
         raise ExportError(f"{out} is not empty (use --force to write into it anyway)")
     for path, content in items:

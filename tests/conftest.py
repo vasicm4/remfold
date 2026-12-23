@@ -18,6 +18,9 @@ import psycopg
 import pytest
 from psycopg import sql
 
+# Importing LiteLLM loads the .env of any folder above the virtual environment,
+# such as this repository's own, whose settings the tests must not run with.
+os.environ["LITELLM_MODE"] = "PRODUCTION"
 # `pytest -s` gives the CLI a real terminal: don't ask PyPI from tests.
 os.environ["REMFOLD_UPDATE_CHECK"] = "false"
 # Nor read, or write, this user's own Remfold settings.

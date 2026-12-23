@@ -32,10 +32,10 @@ from remfold.dream.consolidate import (
 )
 from remfold.dream.context import render_memory, session_batches, session_units, shown_in_full
 from remfold.dream.extract import EXTRACT_PROMPT_VERSION, Finding, extract
-from remfold.dream.ops import Operation
+from remfold.dream.ops import AddOp, Operation, UpdateOp
 from remfold.dream.review import FileChange, changes_between, make_proposal
 from remfold.dream.runs import DreamRun, DreamRunStore
-from remfold.dream.write import WRITE_RULES_VERSION, findings_to_ops
+from remfold.dream.write import WRITE_RULES_VERSION, fallback_op, findings_to_ops
 
 PROMPT_VERSION = f"{EXTRACT_PROMPT_VERSION}+{WRITE_RULES_VERSION}+{CONSOLIDATE_PROMPT_VERSION}"
 
@@ -159,6 +159,8 @@ class Dreamer:
                     await self._apply(report, run.id)
                 files = await self.files.list_files(ns)
         except Exception as exc:
+            if isinstance(exc, LLMError):
+                await self.runs.add_usage(run.id, exc.usage.tokens_in, exc.usage.tokens_out)
             report.run = await self.runs.finish(
                 run.id, "failed", error=f"{type(exc).__name__}: {exc}"
             )
@@ -174,6 +176,7 @@ class Dreamer:
                 await self._consolidate(report, run.id, files, review)
             except LLMError as exc:
                 # The new facts are in; tidying can wait for the next dream.
+                await self.runs.add_usage(run.id, exc.usage.tokens_in, exc.usage.tokens_out)
                 errors.append(f"consolidate pass failed: {exc}")
             except Exception as exc:
                 # Anything else is a bug or an outage: record it, so the run is
@@ -225,9 +228,23 @@ class Dreamer:
         # Against memory as it is now, under the lock: the model calls take
         # a while, and an agent may have changed the text a finding replaces.
         ops = findings_to_ops(report.findings, await batch.list_files())
-        report.applied = await apply_ops(
+        result = await apply_ops(
             self.files, report.namespace, ops, dream_run_id=run_id, batch=batch
         )
+        # What a file could not take (it is full, or its path is a folder) is
+        # kept elsewhere: these sessions are not read again.
+        refused = [o.op for o in result.rejected if isinstance(o.op, AddOp | UpdateOp)]
+        if again := fallback_op(refused, {f.path for f in await batch.list_files()}):
+            second = await apply_ops(
+                self.files,
+                report.namespace,
+                [again],
+                dream_run_id=run_id,
+                batch=batch,
+                numbers=[len(ops)],
+            )
+            result = ApplyResult(result.outcomes + second.outcomes)
+        report.applied = result
 
     @staticmethod
     async def _mark_dreamed(batch: FileBatch, report: DreamReport, run_id: UUID) -> None:

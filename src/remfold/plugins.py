@@ -91,6 +91,19 @@ async def build_memory_prompt(
     return render_memory_prompt(index, inlined)
 
 
+# What a harness itself sends as a prompt or stores as a user message.
+_NOT_THE_USER = (
+    "<task-notification", "<system-reminder", "<agent-message", "<local-command-",
+    "<command-name>", "<command-message>",
+    "This session is being continued from a previous conversation that ran out of context",
+)  # fmt: skip
+
+
+def is_typed(text: str) -> bool:
+    """Whether a prompt is the user's, not one the harness sent by itself."""
+    return not text.lstrip().startswith(_NOT_THE_USER)
+
+
 MAX_STEP_CHARS = 100_000
 
 
@@ -214,8 +227,8 @@ class MemoryPlugin:
         """Log one step. Blank content is skipped; very long content is cut."""
         if not content or not content.strip():
             return
-        content = cap_step(self.episodes.clean(content), self.max_step_chars)
         try:
+            content = cap_step(self.episodes.clean(content), self.max_step_chars)
             role = Role(role)
             episode_id = await self._ensure_episode()
             try:
@@ -231,17 +244,13 @@ class MemoryPlugin:
             log.warning("could not log a %s step to memory", role, exc_info=True)
 
     async def on_tool_call(self, name: str, arguments: Any, *, call_id: str | None = None) -> None:
-        body = json.dumps({"tool": name, "arguments": arguments}, ensure_ascii=False, default=str)
+        body = _as_json({"tool": name, "arguments": arguments})
         await self.on_step(Role.TOOL_CALL, body, _tool_meta(name, call_id))
 
     async def on_tool_result(
         self, name: str, output: Any, *, call_id: str | None = None, is_error: bool = False
     ) -> None:
-        text = (
-            output
-            if isinstance(output, str)
-            else json.dumps(output, ensure_ascii=False, default=str)
-        )
+        text = output if isinstance(output, str) else _as_json(output)
         meta = _tool_meta(name, call_id) | ({"is_error": True} if is_error else {})
         await self.on_step(Role.TOOL_RESULT, text, meta)
 
@@ -268,6 +277,13 @@ class MemoryPlugin:
 
     async def __aexit__(self, *exc: object) -> None:
         await self.on_session_end()
+
+
+def _as_json(value: Any) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError, RecursionError):  # such as a tuple for a key, or a cycle
+        return repr(value)
 
 
 def _tool_meta(name: str, call_id: str | None) -> dict[str, Any]:

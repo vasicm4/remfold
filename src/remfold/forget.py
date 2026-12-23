@@ -43,6 +43,7 @@ SESSION_KEYS = frozenset(
         "session_id",
         "transcript_from",
         "transcript_lines",
+        "transcript_mark",
         "logged_at",
         "continues",
     }

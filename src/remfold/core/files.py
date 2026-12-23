@@ -32,7 +32,7 @@ from psycopg import AsyncConnection, Rollback
 from psycopg.rows import class_row
 from psycopg_pool import AsyncConnectionPool
 
-from remfold.core.chunking import chunk_markdown
+from remfold.core.chunking import chunk_markdown, is_list_item
 from remfold.core.index import EMPTY_INDEX, INDEX_PATH, is_reserved, render_index, summarize
 
 
@@ -563,8 +563,11 @@ class FileBatch:
         def change(current: MemoryFile | None) -> str:
             if current is None or not current.content:
                 return addition
-            sep = "\n" if addition.startswith("#") else ""  # blank line before a heading
-            return current.content + sep + addition
+            # A blank line before a heading, and before a paragraph, which would
+            # else become part of the entry above it. Not before what continues
+            # that entry on purpose: it is indented.
+            joins = is_list_item(addition) or addition[0].isspace()
+            return current.content + ("" if joins else "\n") + addition
 
         return await self._change(
             path,

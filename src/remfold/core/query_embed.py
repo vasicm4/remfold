@@ -7,6 +7,7 @@ LiteLLM. The vectors are the same either way.
 """
 
 import asyncio
+import http.client
 import json
 import math
 import os
@@ -66,7 +67,7 @@ async def embed_query(s: Settings, text: str, max_wait: float) -> list[float]:
     provider = s.embedding_model.partition("/")[0]
     try:
         vector = await asyncio.to_thread(_send, request, provider, max_wait)
-    except (OSError, ValueError, LookupError, TypeError) as exc:
+    except (OSError, http.client.HTTPException, ValueError, LookupError, TypeError) as exc:
         raise LLMError(f"embedding call to {s.embedding_model} failed: {exc}") from exc
     if len(vector) != s.embedding_dim or not all(map(math.isfinite, vector)):
         raise LLMError(

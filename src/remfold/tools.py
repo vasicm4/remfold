@@ -14,6 +14,7 @@ from datetime import UTC
 from typing import Any, Literal
 from uuid import UUID
 
+from psycopg import DataError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from remfold.core.episodes import EpisodeNotFound, EpisodeStore
@@ -240,7 +241,7 @@ class MemoryTools:
             return ToolOutput(validation_message(exc), is_error=True)
         try:
             text = await getattr(self, name)(args)
-        except (MemoryFileError, EpisodeNotFound, ValueError) as exc:
+        except (MemoryFileError, EpisodeNotFound, ValueError, DataError) as exc:
             return ToolOutput(_error_message(exc), is_error=True)
         return ToolOutput(text)
 

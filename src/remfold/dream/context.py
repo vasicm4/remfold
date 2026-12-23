@@ -83,10 +83,13 @@ class SessionUnit:
 
 
 def session_units(transcript: Transcript, budget: int) -> list[SessionUnit]:
-    """Render a session as one unit, or several when it exceeds `budget` characters."""
+    """Render a session as one unit, or several when it exceeds `budget` characters.
+    None at all if nothing was said in it: that is not worth a model call."""
     ep = transcript.episode
     started = ep.started_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
     lines = [render_step(s.role, s.content) for s in transcript.steps if s.role is not Role.SYSTEM]
+    if not lines:
+        return []
     parts: list[list[str]] = [[]]
     size = 0
     for line in lines:
@@ -99,7 +102,7 @@ def session_units(transcript: Transcript, budget: int) -> list[SessionUnit]:
     for i, part in enumerate(parts, 1):
         label = f" (part {i} of {len(parts)})" if len(parts) > 1 else ""
         header = f"### Session {ep.id}{label}, {started}"
-        units.append(SessionUnit(ep.id, header + "\n" + "\n".join(part or ["(no steps)"])))
+        units.append(SessionUnit(ep.id, header + "\n" + "\n".join(part)))
     return units
 
 
