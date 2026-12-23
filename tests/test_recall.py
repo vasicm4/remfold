@@ -46,12 +46,18 @@ def env(migrated_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> I
 
 
 def log(*steps: tuple[str, str], session: str = "old", namespace: str = "u1") -> UUID:
+    return log_in(None, *steps, session=session, namespace=namespace)
+
+
+def log_in(
+    cwd: object, *steps: tuple[str, str], session: str = "old", namespace: str = "u1"
+) -> UUID:
     async def go() -> UUID:
         async with await Remfold.connect(embedder=FakeEmbedder(DIM), run_worker=False) as m:
             episode = await m.episodes.log_episode(
                 namespace,
                 [NewStep(role, text, {}, None) for role, text in steps],
-                {"claude_session_id": session},
+                {"claude_session_id": session} | ({"cwd": str(cwd)} if cwd else {}),
             )
             assert await m.flush()
             return episode.id

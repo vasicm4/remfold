@@ -422,6 +422,29 @@ Known and left for later:
     - Qwen Code, Gemini CLI and Factory Droid follow their documentation and were not run. Droid does not give its hooks the reply.
     - `remfold backfill` reads only Claude Code's transcripts.
 
+- [x] **T40 Project-aware recall:** what was said in this project comes before what was said in others · ← T39
+  - Done when a prompt that two projects have an answer to gets the one of its own project
+  - Notes:
+    - `src/remfold/projects.py`: a project is a git repository, worktrees included (also deleted ones inside it). Without git, a folder and those below it, but not all of the home folder.
+    - No migration: episodes already have the `cwd`. Sessions without one count as this project's.
+    - Other projects are searched only if this one has nothing close enough, and their messages are labelled. `REMFOLD_RECALL_OTHER_PROJECTS=false` leaves them out.
+  - Measured with mistral-embed on 24 messages and 32 prompts written for this, in three projects: at 0.74, wrong-project messages fall from 0.78 a prompt to 0, the right ones stay at 83%, and wishes that hold everywhere stay at 71%. A higher cutoff for other projects lost more of those wishes and kept more of the noise.
+  - 48,000 messages in 3,000 sessions: 0.2 s at worst, when nearly all are from other projects.
+  - Known limits:
+    - A wish that holds everywhere is not recalled if this project has something close as well. Dreaming puts those in the memory files.
+    - A deleted worktree outside its repository counts as a project of its own.
+- [x] **T41 `remfold calibrate`:** measure the recall cutoff on the user's own memory · ← T38
+  - Done when recall can be used with an embedding model that has no built-in cutoff, without guessing one
+  - Notes:
+    - Replays earlier prompts without a cutoff, the dream model judges the three best messages for each, and the cutoff is where helpful and other messages separate best. Refuses if there is too little to go by, or nothing separates.
+    - Changes nothing without `--save`, which writes `REMFOLD_RECALL_MIN_SIMILARITY` to the user's settings file.
+  - Checked on 97 sessions of LongMemEval with mistral-embed and Mistral Small 4: replaying its questions gave 0.76 and 0.778, its labels 0.76 to 0.78.
+  - Known limits:
+    - The cutoff depends on the kind of prompt. Replaying the long prompts stored in those sessions gave 0.83 to 0.87, which finds 12 to 26% of the answers to the short questions, against 72 to 82%.
+    - It varies: samples of the same memory differed by up to 0.035, and it moved from 0.849 to 0.793 when the sessions were split over two projects.
+    - The saved cutoff is not tied to the embedding model it was measured with.
+    - Not run on a real user's memory, or with a local model.
+
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 
 ## Gaps found in the original plan

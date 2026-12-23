@@ -240,11 +240,29 @@ up before this existed, run `remfold setup claude-code` again to get the hook.
 - It delays each prompt by about half a second to a second. With the database or the embedding
   model down, the prompt goes through without it.
 - The prompt is sent to your embedding model, with secrets masked. That is local with the defaults.
+- The project you are in comes first. Messages from other projects are only added if this one has
+  nothing, and say which project they are from. A project is a git repository with its worktrees,
+  or without git, a folder and those below it. `REMFOLD_RECALL_OTHER_PROJECTS=false` leaves the
+  others out altogether.
 - What counts as close enough depends on the embedding model. It is built in for
   `nomic-embed-text` (0.65) and `mistral-embed` (0.74); with any other model nothing is recalled
-  until you set `REMFOLD_RECALL_MIN_SIMILARITY` (a cosine similarity). Raise it if what is added
-  is off the point, lower it if too little is.
+  until you run `remfold calibrate --save` or set `REMFOLD_RECALL_MIN_SIMILARITY` (a cosine
+  similarity). Raise it if what is added is off the point, lower it if too little is.
 - `REMFOLD_RECALL_STEPS` is the most messages to add (default 5, at most 12); 0 turns recall off.
+
+`remfold calibrate` measures the cutoff on your own memory:
+
+```bash
+remfold calibrate                       # shows what the current and the measured cutoff let through
+remfold calibrate --save                # and uses the measured one
+```
+
+It replays 60 of your earlier prompts, and has the dream model judge which of the messages found
+for them help. That sends the prompts and messages to the dream model, as dreaming does, and the
+prompts to the embedding model. It takes about 12 calls, and at least 20 earlier prompts.
+
+The cutoff suits prompts like the ones replayed: if yours are mostly long, short questions will find
+less. Measure again after changing the embedding model, since the saved cutoff applies to any.
 
 ## Use it from Codex and other harnesses
 
@@ -275,7 +293,7 @@ read.
 | When | Command | Reads | Prints |
 |---|---|---|---|
 | a session starts | `remfold hook session-start --source=NAME` | | the memory prompt |
-| before a prompt | `remfold hook user-prompt --source=NAME` | `session_id`, `prompt` | what is recalled |
+| before a prompt | `remfold hook user-prompt --source=NAME` | `session_id`, `prompt`, `cwd` | what is recalled |
 | after a reply | `remfold hook turn-end --source=NAME` | `session_id`, `last_assistant_message` or `prompt_response` | |
 | a session ends | `remfold hook session-end --source=NAME` | `session_id` | |
 

@@ -130,11 +130,14 @@ class Remfold:
         *,
         episodes: Collection[UUID] = (),
         shown: Collection[tuple[UUID, int]] = (),
+        cwd: str | None = None,
     ) -> list[RecalledStep]:
         """What earlier sessions said about `prompt`: only messages closer to it
         than the cutoff, so often none. Leaves out `episodes` (the session that
-        asks) and the steps in `shown`. `remfold.recall.render` makes it text for
-        the agent. In a session, use `recall` of the plugin or the adapter.
+        asks) and the steps in `shown`. With `cwd`, messages from other projects
+        than that folder's only come if it has none. `remfold.recall.render`
+        makes it text for the agent. In a session, use `recall` of the plugin
+        or the adapter.
         """
         s = self.settings
         query = query_of(prompt, redact=s.redact_secrets)
@@ -152,6 +155,8 @@ class Remfold:
                 s.recall_steps,
                 episodes=episodes,
                 shown=shown,
+                cwd=cwd,
+                other_projects=s.recall_other_projects,
             )
 
     def dreamer(self, chat: ChatModel | None = None) -> Dreamer:

@@ -110,6 +110,10 @@ class Settings(BaseSettings):
     the value measured for the embedding model; a model without one recalls
     nothing until this is set."""
 
+    recall_other_projects: bool = True
+    """Recall what was said in other projects (git repositories) when the one the
+    prompt is typed in has nothing on it. Off, only this project is searched."""
+
     update_check: bool = True
     """Ask PyPI, at most once a day, whether a newer Remfold is out, and say so
     after a command run in a terminal. The date is kept in cache_dir, so turning

@@ -402,7 +402,7 @@ def _check_hooks(
             "warn",
             f"{client} recall",
             f"nothing is recalled, since no cutoff is known for {s.embedding_model}",
-            "Set REMFOLD_RECALL_MIN_SIMILARITY, or REMFOLD_RECALL_STEPS=0 to do without.",
+            "Run `remfold calibrate --save`, or set REMFOLD_RECALL_STEPS=0.",
         )
     if calls and any(data.get("disableAllHooks") is True for data in settings):
         yield Check("fail", label, "all hooks are turned off", "Take out `disableAllHooks`.")
