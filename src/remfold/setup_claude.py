@@ -36,6 +36,8 @@ HOOKS = {
     "UserPromptSubmit": ("user-prompt", 15),
     "SessionEnd": ("session-end", 60),
 }
+Hooks = dict[str, tuple[str, int]]
+EVENTS = frozenset({"session-start", "user-prompt", "turn-end", "session-end"})
 CLAUDE_TIMEOUT = 60
 
 
@@ -101,7 +103,7 @@ def _json_text(data: Any) -> str:
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 
-def _object(value: Any) -> dict[str, Any]:
+def as_object(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
@@ -112,10 +114,10 @@ def registered_server(scope: Scope) -> dict[str, Any] | None:
     places = [config]
     if scope == "local":
         # Kept under the root of the repository, if the folder is in one.
-        projects = _object(config.get("projects"))
-        places = [_object(projects.get(str(folder))) for folder in _project_folders()]
+        projects = as_object(config.get("projects"))
+        places = [as_object(projects.get(str(folder))) for folder in _project_folders()]
     for place in places:
-        server = _object(place.get("mcpServers")).get(SERVER)
+        server = as_object(place.get("mcpServers")).get(SERVER)
         if isinstance(server, dict):
             return server
     return None
@@ -216,10 +218,9 @@ def hook_call(hook: Any) -> HookCall | None:
         words = list(lexer)
     except ValueError:  # a quote that is not closed
         return None
-    names = {name for name, _ in HOOKS.values()}
     for i in range(1, len(words) - 1):
         program = re.split(r"[/\\]", words[i - 1])[-1]
-        if words[i] == "hook" and words[i + 1] in names and _REMFOLD.fullmatch(program):
+        if words[i] == "hook" and words[i + 1] in EVENTS and _REMFOLD.fullmatch(program):
             break
     else:
         return None
@@ -234,8 +235,9 @@ def hook_call(hook: Any) -> HookCall | None:
         launcher
     )
     options = namespace_args(namespace_in(rest)), ["--namespace", namespace_in(rest)]
+    own = [word for word in rest if not word.startswith("--source=")]
     plain = (
-        alone and not env and not re.search(r"[<>$~*?]", unquoted) and (not rest or rest in options)
+        alone and not env and not re.search(r"[<>$~*?]", unquoted) and (not own or own in options)
     )
     if os.name != "nt" and "\\" in unquoted:
         plain = False
@@ -248,22 +250,27 @@ def is_our_hook(hook: Any) -> bool:
     return call is not None and call.plain
 
 
-def hook_calls(settings: dict[str, Any]) -> list[HookCall]:
-    """Every call of Remfold in the hooks of Claude Code's settings."""
+def hook_calls(settings: dict[str, Any], hooks: Hooks = HOOKS) -> list[HookCall]:
+    """Every call of Remfold in the hooks of a harness's settings."""
     calls = []
-    for event, (name, _) in HOOKS.items():
-        groups = _object(settings.get("hooks")).get(event)
+    for event, (name, _) in hooks.items():
+        groups = as_object(settings.get("hooks")).get(event)
         for group in groups if isinstance(groups, list) else []:
-            entries = _object(group).get("hooks")
+            entries = as_object(group).get("hooks")
             found = map(hook_call, entries if isinstance(entries, list) else [])
             calls += [call for call in found if call and call.event == name]
     return calls
 
 
 def merge_hooks(
-    settings: dict[str, Any], command: list[str] | None, namespace: str | None = None
+    settings: dict[str, Any],
+    command: list[str] | None,
+    namespace: str | None = None,
+    *,
+    events: Hooks = HOOKS,
+    source: str | None = None,
 ) -> dict[str, Any]:
-    """Claude Code's `settings` with Remfold's hooks, run by `command`, or
+    """A harness's `settings` with Remfold's hooks, run by `command`, or
     without them if it is None. The rest is as it was. A hook that is there
     already gets the new command in its place and keeps its other options. One
     that does more than call Remfold is the user's: it is left alone, and none
@@ -271,15 +278,16 @@ def merge_hooks(
     settings = json.loads(json.dumps(settings))  # the caller compares with the original
     hooks = settings.setdefault("hooks", {})
     if not isinstance(hooks, dict):
-        raise SetupError("'hooks' in Claude Code's settings is not an object; not touching it")
-    custom = {call.event for call in hook_calls(settings) if not call.plain}
-    for event, (name, timeout) in HOOKS.items():
+        raise SetupError("'hooks' in the settings is not an object; not touching it")
+    custom = {call.event for call in hook_calls(settings, events) if not call.plain}
+    for event, (name, timeout) in events.items():
         groups = hooks.get(event, [])
         if not isinstance(groups, list):
-            raise SetupError(f"'hooks.{event}' in Claude Code's settings is not a list")
+            raise SetupError(f"'hooks.{event}' in the settings is not a list")
         wanted: dict[str, Any] | None = None
         if command is not None:
             args = [*command, "hook", name, *namespace_args(namespace)]
+            args += [f"--source={source}"] if source else []
             wanted = {"type": "command", "command": join_command(args), "timeout": timeout}
         kept_groups = []
         done: set[str] = set()  # the matchers that have ours
@@ -389,7 +397,9 @@ def _fields(values: dict[str, str | None]) -> dict[str, str]:
     return {k: v for k, v in names.items() if v is not None and k in Settings.model_fields}
 
 
-def settings_to_save(env: dict[str, str]) -> SavedSettings:
+def settings_to_save(
+    env: dict[str, str], client: str = "Claude Code", program: str = "claude"
+) -> SavedSettings:
     """The settings in use here that hooks started elsewhere would miss. `env`
     is what is set for the MCP server alone: it has to hold for the hooks too."""
     from dotenv import dotenv_values
@@ -413,8 +423,8 @@ def settings_to_save(env: dict[str, str]) -> SavedSettings:
     if clash:
         names = ", ".join(f"REMFOLD_{k.upper()}" for k in clash)
         raise SetupError(
-            f"Claude Code's MCP server was added with another {names} than {path} has, which the "
-            f"hooks read. Correct that file, or remove the server: claude mcp remove {SERVER}"
+            f"{client}'s MCP server was added with another {names} than {path} has, which the "
+            f"hooks read. Correct that file, or remove the server: {program} mcp remove {SERVER}"
         )
     different, wanted = [], dict(server)
     for field in sorted(current.model_fields_set):
@@ -544,21 +554,25 @@ def _listed(names: Iterable[str]) -> str:
     return f"{', '.join(first)} and {last}" if first else last
 
 
-def _update_hooks(
-    path: Path, change: Callable[[dict[str, Any]], dict[str, Any]], what: str, dry_run: bool
+def update_hooks(
+    path: Path,
+    change: Callable[[dict[str, Any]], dict[str, Any]],
+    what: str,
+    dry_run: bool,
+    events: Hooks = HOOKS,
 ) -> None:
-    # Read again: Claude Code may have saved something since the first check.
+    # Read again: the harness may have saved something since the first check.
     old = read_json(path, to_write=True)
     new = change(old)
     if new == old:
         print(f"Hooks: nothing to change in {path}")
     elif dry_run:
-        print(f"Would {what} the {_listed(HOOKS)} hooks in {path}")
+        print(f"Would {what} the {_listed(events)} hooks in {path}")
     else:
         backup = write_json(path, new)
         copy = f" (the old file is {backup.name})" if backup else ""
         print(f"Hooks: {path} updated{copy}")
-    for call in hook_calls(new):
+    for call in hook_calls(new, events):
         if not call.plain:
             print(
                 "Note: this hook does more than call Remfold, and was left as it is:\n  "
@@ -566,12 +580,41 @@ def _update_hooks(
             )
 
 
-def setup(scope: Scope, *, namespace: str | None = None, dry_run: bool = False) -> None:
+def apply_settings(
+    saved: SavedSettings, dry_run: bool, client: str = "Claude Code", program: str = "claude"
+) -> None:
+    """Create the tables and write the settings file, and say so."""
     from remfold.core.migrate import migrate
 
+    url = saved.in_use.database_url
+    where = database_name(url)
+
+    if dry_run:
+        print(f"Would create or update the tables in database {where}")
+    else:
+        applied = migrate(url, saved.in_use.embedding_dim)
+        done = f"applied {len(applied)} migration(s)" if applied else "up to date"
+        print(f"Database: {where}, {done}")
+    if saved.new:
+        if not dry_run:
+            replace_file(saved.path.resolve(), saved.text, 0o600)  # it may hold a password
+        print(f"{'Would save' if dry_run else 'Settings: saved'} in {saved.path}:")
+        print("  " + ", ".join(saved.new))
+    if saved.different:
+        print(
+            f"Note: {client} has another value for {', '.join(saved.different)} than is set here,"
+        )
+        print(f"  and keeps it. If it is out of date, change it in {saved.path}")
+        print(f"  and in the MCP server's own settings (`{program} mcp get remfold`).")
+    if saved.api_keys:
+        print(f"Note: {', '.join(saved.api_keys)} is only in this folder's .env, and not copied.")
+        print(f"  Add it to {saved.path} if the embedding model or `remfold worker` needs it.")
+
+
+def setup(scope: Scope, *, namespace: str | None = None, dry_run: bool = False) -> None:
     command = launch_command()
     server = registered_server(scope)
-    env = {str(k): str(v) for k, v in _object((server or {}).get("env")).items()}
+    env = {str(k): str(v) for k, v in as_object((server or {}).get("env")).items()}
     args = (server or {}).get("args")
     path = settings_path(scope)
     old = read_json(path, to_write=True)
@@ -595,30 +638,7 @@ def setup(scope: Scope, *, namespace: str | None = None, dry_run: bool = False) 
     saved = settings_to_save(env)
     if saved.new:
         check_writable(saved.path)
-    url = saved.in_use.database_url
-    where = database_name(url)
-
-    if dry_run:
-        print(f"Would create or update the tables in database {where}")
-    else:
-        applied = migrate(url, saved.in_use.embedding_dim)
-        done = f"applied {len(applied)} migration(s)" if applied else "up to date"
-        print(f"Database: {where}, {done}")
-    if saved.new:
-        if not dry_run:
-            replace_file(saved.path.resolve(), saved.text, 0o600)  # it may hold a password
-        print(f"{'Would save' if dry_run else 'Settings: saved'} in {saved.path}:")
-        print("  " + ", ".join(saved.new))
-    if saved.different:
-        print(
-            f"Note: Claude Code has another value for {', '.join(saved.different)} than is set "
-            "here,"
-        )
-        print(f"  and keeps it. If it is out of date, change it in {saved.path}")
-        print("  and in the MCP server's own settings (`claude mcp get remfold`).")
-    if saved.api_keys:
-        print(f"Note: {', '.join(saved.api_keys)} is only in this folder's .env, and not copied.")
-        print(f"  Add it to {saved.path} if the embedding model or `remfold worker` needs it.")
+    apply_settings(saved, dry_run)
 
     new = {
         "command": command[0],
@@ -626,7 +646,7 @@ def setup(scope: Scope, *, namespace: str | None = None, dry_run: bool = False) 
         "env": env,
     }
     _set_server(scope, server, new, dry_run)
-    _update_hooks(path, add, "add", dry_run)
+    update_hooks(path, add, "add", dry_run)
     other = settings_path("local" if scope == "user" else "user")
     if hook_calls(read_json(other)):
         print(
@@ -667,5 +687,5 @@ def remove(scope: Scope, *, namespace: str | None = None, dry_run: bool = False)
         else:
             _claude(program, command)
             print("MCP server: removed")
-    _update_hooks(path, take_out, "remove", dry_run)
+    update_hooks(path, take_out, "remove", dry_run)
     print("Nothing has changed." if dry_run else "The memory and its settings were kept.")

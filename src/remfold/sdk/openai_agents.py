@@ -72,6 +72,11 @@ class OpenAIAgentsSession:
         """`base` plus the memory section, for `Agent(instructions=...)`."""
         return self.start.system_prompt(base)
 
+    async def recall(self, prompt: str) -> str:
+        """What earlier sessions said about `prompt`, or an empty text. Put it
+        before the agent's input, and give `log_turn` the prompt alone."""
+        return await self.plugin.recall(prompt)
+
     async def log_turn(self, user_input: str, result: RunResult) -> int:
         """Log the user's message and everything the run produced. Returns steps written."""
         written = 0

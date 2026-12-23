@@ -406,7 +406,21 @@ Known and left for later:
   - Known limits:
     - nomic-embed-text's 0.65 rests on 19 LoCoMo questions with cached vectors. It has not been measured on developer prompts.
     - Remfold 0.1.5 and earlier exit with 2 on `hook user-prompt`. After a downgrade, take the hook out of the settings, or every prompt is rejected.
-    - Memory files are not searched, only sessions. The SDK adapters have no recall.
+    - Memory files are not searched, only sessions.
+
+- [x] **T39 Recall in any harness:** Codex with one command, others through the same hooks, and the SDK · ← T38
+  - Done when a real Codex session is logged and the next one recalls it, and nothing in the hooks is Claude Code's alone
+  - Notes:
+    - `UserPromptSubmit` with `prompt` in and `additionalContext` out is what Codex, Qwen Code and Factory Droid use too; Gemini CLI calls it `BeforeAgent`. The hooks answer with the event name they were given.
+    - `src/remfold/turns.py`: with `--source NAME`, sessions are logged turn by turn from the hooks' own fields (new event `turn-end` for the reply). Codex says its transcript format is not stable, and the others have their own. Tool calls are missing that way; recall doesn't use them.
+    - Logging comes before recall and doesn't depend on it. A resumed session goes on in a new episode (`continues`).
+    - `remfold setup codex` (`setup_codex.py`) shares its parts with the Claude Code setup. Codex adds the MCP server itself; the hooks go in `hooks.json`. `doctor` checks Codex if it is installed or connected.
+    - SDK: `Remfold.recall`, and `recall` on the plugin and all three adapters. `remfold recall` prints plain text.
+  - Checked with the real Codex 0.180.0 in a throwaway home, against a stand-in for the Responses API: set up, session logged, and the next session's request to the model held the recalled messages.
+  - Known limits:
+    - Codex skips hooks that are not trusted, silently, and Remfold can't see whether they are. Setup and `doctor` say so.
+    - Qwen Code, Gemini CLI and Factory Droid follow their documentation and were not run. Droid does not give its hooks the reply.
+    - `remfold backfill` reads only Claude Code's transcripts.
 
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 

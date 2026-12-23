@@ -22,8 +22,9 @@ from psycopg import sql
 os.environ["REMFOLD_UPDATE_CHECK"] = "false"
 # Nor read, or write, this user's own Remfold settings.
 os.environ["XDG_CONFIG_HOME"] = tempfile.mkdtemp(prefix="remfold-test-config-")
-# Nor Claude Code's, which `remfold doctor` looks at.
+# Nor Claude Code's and Codex's, which `remfold doctor` looks at.
 os.environ["CLAUDE_CONFIG_DIR"] = tempfile.mkdtemp(prefix="remfold-test-claude-")
+os.environ["CODEX_HOME"] = tempfile.mkdtemp(prefix="remfold-test-codex-")
 
 PG_IMAGE = "pgvector/pgvector:pg16"
 

@@ -23,13 +23,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     init.set_defaults(func=_cmd_init)
 
-    setup = sub.add_parser("setup", help="connect Remfold to Claude Code: MCP server and hooks")
-    setup.add_argument("client", choices=("claude-code",))
+    setup = sub.add_parser(
+        "setup", help="connect Remfold to Claude Code or Codex: MCP server and hooks"
+    )
+    setup.add_argument("client", choices=("claude-code", "codex"))
     setup.add_argument(
         "--scope",
         choices=("user", "local"),
         default="user",
-        help="all your projects (the default), or only the current folder",
+        help="all your projects (the default), or only the current folder (Claude Code only)",
     )
     setup.add_argument(
         "--namespace", type=_given, help="whose memory; the default is the one in the settings"
@@ -38,7 +40,7 @@ def build_parser() -> argparse.ArgumentParser:
     setup.add_argument("--remove", action="store_true", help="disconnect; the memory is kept")
     setup.set_defaults(func=_cmd_setup)
 
-    doctor = sub.add_parser("doctor", help="check the database, the models and Claude Code")
+    doctor = sub.add_parser("doctor", help="check the database, the models, Claude Code and Codex")
     _ns_arg(doctor)
     doctor.add_argument("--no-models", action="store_true", help="don't call the models")
     doctor.set_defaults(func=_cmd_doctor)
@@ -51,9 +53,17 @@ def build_parser() -> argparse.ArgumentParser:
     mcp.set_defaults(func=_cmd_mcp)
 
     hook = sub.add_parser("hook", help="Claude Code hooks (read the hook JSON on stdin)")
-    hook.add_argument("event", choices=("session-start", "user-prompt", "session-end"))
+    hook.add_argument("event", choices=("session-start", "user-prompt", "turn-end", "session-end"))
     hook.add_argument("--namespace", help="whose memory; overrides REMFOLD_NAMESPACE")
+    hook.add_argument(
+        "--source", type=_given, help="the harness, if it is not Claude Code, such as codex"
+    )
     hook.set_defaults(func=_cmd_hook)
+
+    recall = sub.add_parser("recall", help="print what earlier sessions said about a prompt")
+    recall.add_argument("prompt", nargs="?", help="read from stdin if left out")
+    _ns_arg(recall)
+    recall.set_defaults(func=_cmd_recall)
 
     backfill = sub.add_parser("backfill", help="log the Claude Code sessions from before Remfold")
     _ns_arg(backfill)
@@ -186,12 +196,19 @@ def _namespace(args: argparse.Namespace) -> str:
 def _cmd_setup(args: argparse.Namespace) -> int:
     import psycopg
 
+    from remfold import setup_claude, setup_codex
     from remfold.core.migrate import MigrationError
-    from remfold.setup_claude import SetupError, remove, setup
+    from remfold.setup_claude import SetupError
 
-    run = remove if args.remove else setup
     try:
-        run(args.scope, namespace=args.namespace, dry_run=args.dry_run)
+        if args.client == "codex":
+            if args.scope != "user":
+                raise SetupError("Codex is set up for all your projects; leave out --scope")
+            change = setup_codex.remove if args.remove else setup_codex.setup
+            change(namespace=args.namespace, dry_run=args.dry_run)
+        else:
+            run = setup_claude.remove if args.remove else setup_claude.setup
+            run(args.scope, namespace=args.namespace, dry_run=args.dry_run)
     except psycopg.OperationalError as exc:
         return _fail("setup", f"cannot connect to the database, nothing was changed: {exc}")
     except psycopg.Error as exc:
@@ -227,7 +244,23 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
 def _cmd_hook(args: argparse.Namespace) -> int:
     from remfold.claude_hooks import run_hook
 
-    return run_hook(args.event, args.namespace, sys.stdin.read())
+    return run_hook(args.event, args.namespace, sys.stdin.read(), args.source)
+
+
+def _cmd_recall(args: argparse.Namespace) -> int:
+    from remfold.config import get_settings
+    from remfold.recall import connect, recall
+
+    prompt = sys.stdin.read() if args.prompt is None else args.prompt
+
+    async def run() -> int:
+        async with await connect(get_settings()) as conn:
+            text = await recall(conn, get_settings(), _namespace(args), prompt)
+        if text:
+            print(text)
+        return 0
+
+    return _run("recall", run())
 
 
 def _fail(command: str, message: object) -> int:
@@ -599,7 +632,11 @@ def main(argv: list[str] | None = None) -> int:
         print_banner(sys.stdout)
         parser.print_help()
         return 0
-    if args.command in ("mcp", "hook"):  # started by other programs, which read their output
+    if args.command in (
+        "mcp",
+        "hook",
+        "recall",
+    ):  # started by other programs, which read their output
         return args.func(args)
 
     from remfold.update_check import start_check

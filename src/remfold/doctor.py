@@ -26,6 +26,7 @@ from remfold.dream.review import ns_option
 from remfold.recall import cutoff
 from remfold.setup_claude import (
     HOOKS,
+    Hooks,
     SetupError,
     hook_calls,
     namespace_in,
@@ -33,6 +34,9 @@ from remfold.setup_claude import (
     registered_server,
     settings_path,
 )
+from remfold.setup_codex import HOOKS as CODEX_HOOKS
+from remfold.setup_codex import hooks_path, read_config
+from remfold.setup_codex import registered_server as codex_server
 
 TABLES = ("episodes", "steps", "memory_files", "file_versions", "memory_chunks", "dream_runs")
 DB_TIMEOUT = 5
@@ -276,7 +280,7 @@ def _answers(url: str) -> str | None:
 
 @dataclass(frozen=True)
 class _Use:
-    """Whose memory, and in which database, a command of Claude Code uses."""
+    """Whose memory, and in which database, a command of a harness uses."""
 
     what: str
     namespace: str
@@ -290,9 +294,10 @@ def _use(what: str, namespace: str | None, env: dict[str, str]) -> _Use:
     return _Use(what, namespace or env.get("REMFOLD_NAMESPACE") or s.namespace, url)
 
 
-def _check_server(server: dict[str, Any], uses: list[_Use]) -> Check:
-    label = "Claude Code MCP server"
-    fix = "Run `remfold setup claude-code`."
+def _check_server(
+    server: dict[str, Any], uses: list[_Use], client: str = "Claude Code", fix: str = ""
+) -> Check:
+    label = f"{client} MCP server"
     if server.get("url"):
         url = str(server["url"])
         if problem := _answers(url):
@@ -330,16 +335,61 @@ def check_claude_code(s: Settings, namespace: str) -> Iterator[Check]:
     if server is None:
         yield Check("warn", "Claude Code MCP server", "not set up", fix)
     else:
-        yield _check_server(server, uses)
+        yield _check_server(server, uses, fix=fix)
 
-    calls = [call for data in settings for call in hook_calls(data)]
-    label = "Claude Code hooks"
-    names = {name: event for event, (name, _) in HOOKS.items()}
+    yield from _check_hooks("Claude Code", settings, HOOKS, fix, uses, s)
+    yield from _check_uses(uses, s, namespace)
+
+
+def check_codex(s: Settings, namespace: str) -> Iterator[Check]:
+    """Codex, if Remfold is connected to it, or it is there to be connected to."""
+    fix = "Run `remfold setup codex`."
+    try:
+        config = read_config()
+        hooks = read_json(hooks_path())
+    except SetupError as exc:
+        yield Check("fail", "Codex", str(exc))
+        return
+    server, calls = codex_server(config), hook_calls(hooks, CODEX_HOOKS)
+    if server is None and not calls:
+        if shutil.which("codex"):
+            yield Check("warn", "Codex", "installed, but not set up", fix)
+        return
+    uses: list[_Use] = []
+    if server is None:
+        yield Check("warn", "Codex MCP server", "not set up", fix)
+    else:
+        yield _check_server(server, uses, "Codex", fix)
+    yield from _check_hooks("Codex", [hooks], CODEX_HOOKS, fix, uses, s)
+    features = config.get("features")
+    if isinstance(features, dict) and features.get("hooks") is False:
+        yield Check("fail", "Codex hooks", "all hooks are turned off", "Take out `hooks = false`.")
+    elif calls:
+        yield Check(
+            "ok", "Codex hooks", "whether they are trusted, only Codex can tell: enter /hooks in it"
+        )
+    yield from _check_uses(uses, s, namespace, "Codex", "codex")
+
+
+def _check_hooks(
+    client: str,
+    settings: list[dict[str, Any]],
+    hooks: Hooks,
+    fix: str,
+    uses: list[_Use],
+    s: Settings,
+) -> Iterator[Check]:
+    calls = [call for data in settings for call in hook_calls(data, hooks)]
+    label = f"{client} hooks"
+    names = {name: event for event, (name, _) in hooks.items()}
     missing = [event for name, event in names.items() if name not in {c.event for c in calls}]
     without = {
         "SessionStart": "sessions are not given their memory",
         "UserPromptSubmit": "prompts are not given what earlier sessions said about them",
-        "SessionEnd": "sessions are not logged",
+        "Stop": "what the agent says is not logged",
+        "SessionEnd": "sessions are not logged"
+        if client == "Claude Code"
+        else "sessions count as ended only when they have been idle for hours",
     }
     if len(missing) == len(names):
         yield Check("warn", label, "none, so sessions are neither logged nor given memory", fix)
@@ -350,7 +400,7 @@ def check_claude_code(s: Settings, namespace: str) -> Iterator[Check]:
     if recalls and cutoff(s) is None:
         yield Check(
             "warn",
-            "Recall",
+            f"{client} recall",
             f"nothing is recalled, since no cutoff is known for {s.embedding_model}",
             "Set REMFOLD_RECALL_MIN_SIMILARITY, or REMFOLD_RECALL_STEPS=0 to do without.",
         )
@@ -368,13 +418,18 @@ def check_claude_code(s: Settings, namespace: str) -> Iterator[Check]:
                 yield Check("fail", label, problem, fix)
     if not missing and checked and not any(checked.values()):
         yield Check("ok", label, ", ".join(checked))
-    yield from _check_uses(uses, s, namespace)
 
 
-def _check_uses(uses: list[_Use], s: Settings, namespace: str) -> Iterator[Check]:
+def _check_uses(
+    uses: list[_Use],
+    s: Settings,
+    namespace: str,
+    client: str = "Claude Code",
+    name: str = "claude-code",
+) -> Iterator[Check]:
     """Whether the server and the hooks share a memory, and it is the one checked."""
-    label = "Claude Code memory"
-    fix = "Run `remfold setup claude-code`, with --namespace for whose memory to use."
+    label = f"{client} memory"
+    fix = f"Run `remfold setup {name}`, with --namespace for whose memory to use."
     if len({(use.namespace, use.database) for use in uses}) > 1:
         parts = {f"{u.what}: namespace {u.namespace} in {database_name(u.database)}" for u in uses}
         yield Check("fail", label, "not the same one for all: " + "; ".join(sorted(parts)), fix)
@@ -383,14 +438,14 @@ def _check_uses(uses: list[_Use], s: Settings, namespace: str) -> Iterator[Check
         yield Check(
             "warn",
             label,
-            f"Claude Code uses namespace {other}, and this checked {namespace}",
+            f"{client} uses namespace {other}, and this checked {namespace}",
             f"Run `remfold doctor {ns_option(other)}`.",
         )
     elif uses and uses[0].database != s.database_url:
         yield Check(
             "warn",
             label,
-            f"Claude Code uses {database_name(uses[0].database)}, and this checked "
+            f"{client} uses {database_name(uses[0].database)}, and this checked "
             f"{database_name(s.database_url)}, which is set for this folder only",
             "Run `remfold doctor` in another folder to check that one.",
         )
@@ -430,5 +485,6 @@ async def run_checks(namespace: str, *, models: bool = True) -> int:
         async for check in check_models(s):
             show(check)
     await asyncio.to_thread(show_all, "Claude Code", check_claude_code(s, namespace))
+    await asyncio.to_thread(show_all, "Codex", check_codex(s, namespace))
     print(f"\n{counts['ok']} ok, {counts['warn']} warning(s), {counts['fail']} failure(s)")
     return 1 if counts["fail"] else 0
