@@ -1,7 +1,7 @@
 """Command-line entry point:
 
 remfold init | setup | doctor | mcp | hook | backfill | dream | review | worker | inspect |
-rollback | forget | export
+rollback | forget | export | recall | calibrate
 """
 
 import argparse
@@ -65,6 +65,16 @@ def build_parser() -> argparse.ArgumentParser:
     recall.add_argument("prompt", nargs="?", help="read from stdin if left out")
     _ns_arg(recall)
     recall.set_defaults(func=_cmd_recall)
+
+    calibrate = sub.add_parser(
+        "calibrate", help="measure how similar a message has to be to be recalled"
+    )
+    _ns_arg(calibrate)
+    calibrate.add_argument(
+        "--prompts", type=int, default=60, help="how many earlier prompts to replay (default 60)"
+    )
+    calibrate.add_argument("--save", action="store_true", help="use the cutoff it finds")
+    calibrate.set_defaults(func=_cmd_calibrate)
 
     backfill = sub.add_parser("backfill", help="log the Claude Code sessions from before Remfold")
     _ns_arg(backfill)
@@ -262,6 +272,50 @@ def _cmd_recall(args: argparse.Namespace) -> int:
         return 0
 
     return _run("recall", run())
+
+
+def _cmd_calibrate(args: argparse.Namespace) -> int:
+    from remfold.calibrate import MIN_PROMPTS, calibrate, report, save
+    from remfold.config import get_settings
+    from remfold.core.llm import LLMError, get_chat_model
+    from remfold.setup_claude import SetupError
+
+    if args.prompts < MIN_PROMPTS:
+        return _fail("calibrate", f"--prompts must be at least {MIN_PROMPTS}")
+    ns = _namespace(args)
+
+    async def run() -> int:
+        s = get_settings()
+        memory = await _connect()
+        try:
+            print(f"Namespace {ns}, {s.embedding_model}. {s.dream_model} judges, which takes "
+                  "a while if it is a local model.", flush=True)  # fmt: skip
+            result = await calibrate(
+                memory, ns, get_chat_model(s, role="dream"), prompts=args.prompts
+            )
+        except LLMError as exc:
+            return _fail("calibrate", exc)
+        finally:
+            await memory.close()
+        print("\n".join(report(result)))
+        if result.cutoff is None:
+            return 1
+        print("\nThe measured one suits prompts like those replayed: if they are long, short")
+        print("questions will find less.")
+        if not args.save:
+            print("Nothing has changed. To use the measured one, add --save.")
+            return 0
+        try:
+            path, winner = save(result.cutoff)
+        except (SetupError, OSError) as exc:
+            return _fail("calibrate", exc)
+        print(f"Saved in {path}. It belongs to this embedding model: measure again if you")
+        print("change it, or when the memory has grown a lot.")
+        if winner:
+            print(f"Note: {winner} has another value, which wins over it here.")
+        return 0
+
+    return _run("calibrate", run())
 
 
 def _fail(command: str, message: object) -> int:

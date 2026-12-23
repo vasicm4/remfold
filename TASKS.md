@@ -433,6 +433,17 @@ Known and left for later:
   - Known limits:
     - A wish that holds everywhere is not recalled if this project has something close as well. Dreaming puts those in the memory files.
     - A deleted worktree outside its repository counts as a project of its own.
+- [x] **T41 `remfold calibrate`:** measure the recall cutoff on the user's own memory · ← T38
+  - Done when recall can be used with an embedding model that has no built-in cutoff, without guessing one
+  - Notes:
+    - Replays earlier prompts without a cutoff, the dream model judges the three best messages for each, and the cutoff is where helpful and other messages separate best. Refuses if there is too little to go by, or nothing separates.
+    - Changes nothing without `--save`, which writes `REMFOLD_RECALL_MIN_SIMILARITY` to the user's settings file.
+  - Checked on 97 sessions of LongMemEval with mistral-embed and Mistral Small 4: replaying its questions gave 0.76 and 0.778, its labels 0.76 to 0.78.
+  - Known limits:
+    - The cutoff depends on the kind of prompt. Replaying the long prompts stored in those sessions gave 0.83 to 0.87, which finds 12 to 26% of the answers to the short questions, against 72 to 82%.
+    - It varies: samples of the same memory differed by up to 0.035, and it moved from 0.849 to 0.793 when the sessions were split over two projects.
+    - The saved cutoff is not tied to the embedding model it was measured with.
+    - Not run on a real user's memory, or with a local model.
 
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 

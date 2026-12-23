@@ -7,7 +7,9 @@ when to say nothing: only messages closer to the prompt than a cutoff are
 recalled.
 
 Similarities mean different things in different embedding models, so the cutoff
-belongs to the model. `CUTOFFS` has those that were measured.
+belongs to the model. `CUTOFFS` has those that were measured. The best one also
+depends on the memory: a larger one has more near misses. `remfold calibrate`
+measures it.
 
 What was said in another project is only recalled if this one has nothing. On
 18 prompts in three made-up projects, with mistral-embed, that took the messages
@@ -99,7 +101,7 @@ def known_cutoff(s: Settings, model: str | None = None) -> float:
     if least is None:
         raise ValueError(
             f"no cutoff is known for {model or s.embedding_model}; "
-            "set REMFOLD_RECALL_MIN_SIMILARITY"
+            "run `remfold calibrate`, or set REMFOLD_RECALL_MIN_SIMILARITY"
         )
     return least
 

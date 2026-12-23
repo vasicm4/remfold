@@ -246,9 +246,23 @@ up before this existed, run `remfold setup claude-code` again to get the hook.
   others out altogether.
 - What counts as close enough depends on the embedding model. It is built in for
   `nomic-embed-text` (0.65) and `mistral-embed` (0.74); with any other model nothing is recalled
-  until you set `REMFOLD_RECALL_MIN_SIMILARITY` (a cosine similarity). Raise it if what is added
-  is off the point, lower it if too little is.
+  until you run `remfold calibrate --save` or set `REMFOLD_RECALL_MIN_SIMILARITY` (a cosine
+  similarity). Raise it if what is added is off the point, lower it if too little is.
 - `REMFOLD_RECALL_STEPS` is the most messages to add (default 5, at most 12); 0 turns recall off.
+
+`remfold calibrate` measures the cutoff on your own memory:
+
+```bash
+remfold calibrate                       # shows what the current and the measured cutoff let through
+remfold calibrate --save                # and uses the measured one
+```
+
+It replays 60 of your earlier prompts, and has the dream model judge which of the messages found
+for them help. That sends the prompts and messages to the dream model, as dreaming does, and the
+prompts to the embedding model. It takes about 12 calls, and at least 20 earlier prompts.
+
+The cutoff suits prompts like the ones replayed: if yours are mostly long, short questions will find
+less. Measure again after changing the embedding model, since the saved cutoff applies to any.
 
 ## Use it from Codex and other harnesses
 
