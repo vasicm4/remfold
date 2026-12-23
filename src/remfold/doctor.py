@@ -200,11 +200,25 @@ async def _check_memory(one: Any, s: Settings, ns: str) -> AsyncIterator[Check]:
             "warn",
             "Dreams",
             f"{waiting:,} session(s) waiting, and {ago}",
-            "Run `remfold dream` now, or keep `remfold worker` running.",
+            _dream_fix(s),
         )
     else:
         detail = f"last {started:%Y-%m-%d %H:%M} ({status})" if started else "none yet"
+        detail += ", automatic" if s.auto_dream else ""
         yield Check("ok", "Dreams", f"{detail}; {waiting:,} session(s) waiting")
+
+
+def _dream_fix(s: Settings) -> str:
+    from remfold.dream.auto import log_path
+
+    if not s.auto_dream:
+        return (
+            "Run `remfold dream` now. REMFOLD_AUTO_DREAM=true has the hooks do it, and "
+            "`remfold worker` does while it runs."
+        )
+    log = log_path(s)
+    see = f" {log} may say why it did not." if log and log.exists() else ""
+    return f"The hooks should have started one when a session ended.{see} Run `remfold dream` now."
 
 
 # ---------------------------------------------------------------- models

@@ -83,7 +83,7 @@ flowchart LR
         T["5 memory tools<br/>search · fetch · add · update · delete"]
         P["session plugin<br/>memory.md in the prompt · step logger"]
         D["dreamer<br/>extract → apply → consolidate"]
-        W["worker<br/>every 6h"]
+        W["after a session,<br/>or worker every 6h"]
     end
     subgraph Postgres["Postgres + pgvector"]
         E[("episodes · steps")]
@@ -106,7 +106,7 @@ flowchart LR
 
 - **During a session**, the plugin puts the instructions, the `memory.md` index and short files into the system prompt, and logs every step as an episode. The agent saves and corrects memory with the tools as it works.
 - **Search** is hybrid: pgvector cosine similarity and Postgres full-text rank, merged with reciprocal rank fusion, over session steps, memory file lines, or both.
-- **Dreaming** (on a schedule, or `remfold dream`) reads the sessions not yet dreamed together with the current memory. It writes findings as edits through a validator, in one transaction, then consolidates the files. A failed dream leaves its sessions for the next one.
+- **Dreaming** (after a session, on a schedule, or `remfold dream`) reads the sessions not yet dreamed together with the current memory. It writes findings as edits through a validator, in one transaction, then consolidates the files. A failed dream leaves its sessions for the next one.
 - **Every write** is a new file version with who made it (`agent`, `dream` or `user`) and why. `remfold rollback --dream <id>` undoes a dream.
 
 ## Results
@@ -216,7 +216,7 @@ To start with what you have already worked on, log the sessions from before Remf
 
 ```bash
 remfold backfill                        # what it would log: sessions, dates, folders
-remfold backfill --yes                  # log them; then run `remfold dream`
+remfold backfill --yes                  # log them; `remfold dream` folds them into memory
 remfold backfill --project . --since 2026-11-01
 ```
 
@@ -299,7 +299,8 @@ read.
 
 They print `{"hookSpecificOutput": {"hookEventName": ..., "additionalContext": ...}}`. If yours wants
 plain text, `remfold recall "the prompt"` prints just that, or nothing. Tool calls are not logged
-this way. A session whose end is never reported is closed by `remfold worker` when it is idle.
+this way. A session whose end is never reported is closed when it is idle, by the next
+[automatic dream](#automatic-dreaming) or `remfold worker`.
 
 In your own agent, a session of any adapter can recall too:
 
@@ -324,12 +325,35 @@ Every change is checked before it is written and is versioned, so a bad dream ca
 ```bash
 remfold dream                       # dream now, for REMFOLD_NAMESPACE (or --namespace, --all)
 remfold worker                      # dream every REMFOLD_DREAM_INTERVAL_HOURS (default 6)
+remfold dream --auto                # dream if one is due, as the hooks do
 remfold inspect                     # files, sessions waiting, recent dreams
 remfold inspect projects/falcon.md  # a file and its history: who changed what, and why
 remfold inspect --dream <id>        # what a dream did, including the changes it refused
 remfold rollback --dream <id>       # undo it (--redream to dream its sessions again)
 remfold export --out ./memory       # the memory as plain markdown files
 ```
+
+### Automatic dreaming
+
+After `remfold setup`, Claude Code and Codex start a dream by themselves when a session ends, or
+when one starts and an earlier one never reported its end. It runs in the background, so nothing
+waits for it.
+
+- There is at most one every `REMFOLD_DREAM_INTERVAL_HOURS` (default 6), counting those you start
+  and those that failed, and it takes at most 20 sessions. After a large `remfold backfill`, the
+  rest follows bit by bit, or at once with `remfold dream`, which takes 50 at a time.
+- **It sends your sessions to the dream model without asking each time.** Setup names the model.
+  With a hosted one, that costs money. `REMFOLD_AUTO_DREAM=false` in `~/.config/remfold/.env` turns
+  it off, and `REMFOLD_AUTO_DREAM=false remfold setup claude-code` never turns it on.
+- With `REMFOLD_DREAM_REVIEW=true`, it only proposes its changes, and the next one waits until you
+  have run `remfold review`.
+- Only your own settings file and the environment count for it, not a project's `.env`: a cloned
+  repository could name its own server there. A project with a database of its own is not dreamed
+  automatically.
+- `remfold inspect` lists the dreams, and `remfold doctor` says if they fail or don't run.
+
+If you set Remfold up before 0.1.7, run `remfold setup claude-code` again to turn it on. You don't
+need `remfold worker` as well, unless your sessions come from the SDK.
 
 ### Review a dream before it changes memory
 
@@ -340,7 +364,7 @@ remfold review --approve            # write exactly what was shown, with no mode
 remfold review --discard            # drop it (--redream to dream its sessions again)
 ```
 
-`REMFOLD_DREAM_REVIEW=true` makes every dream wait like this, the worker's too. One proposal waits
+`REMFOLD_DREAM_REVIEW=true` makes every dream wait like this, automatic ones too. One proposal waits
 at a time, and no other dream runs in that memory until it is settled. If a file it touches changes
 in the meantime, it can't be approved any more: discard it with `--redream` and dream again. The
 commands printed under a proposal name it with `--dream <id>`, so they never settle a later one. From

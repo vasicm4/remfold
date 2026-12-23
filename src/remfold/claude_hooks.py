@@ -10,6 +10,9 @@ cannot do on its own.
 
 - `remfold hook turn-end` (Stop): logs the agent's reply, with `--source`.
 
+With `auto_dream`, the start and the end of a session also start a dream if one
+is due. See `remfold.dream.auto`.
+
 They read the hook's JSON from stdin. They never block or fail the session:
 problems are reported on stderr and the exit code is always 0.
 
@@ -35,6 +38,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from remfold.core.episodes import NewStep, Role, storable
+from remfold.dream.auto import start_if_due
 from remfold.plugins import cap_step
 from remfold.turns import TurnLog, reply_of, session_of
 
@@ -186,6 +190,8 @@ async def session_start(namespace: str, payload: dict[str, Any]) -> dict[str, An
     memory = await _connect()
     try:
         prompt = await memory.memory_prompt(namespace)
+        async with memory.pool.connection() as conn:
+            await start_if_due(conn, memory.settings, namespace)
     finally:
         await memory.close()
     return _context(payload, "SessionStart", prompt)
@@ -269,6 +275,7 @@ async def close_session(namespace: str, payload: dict[str, Any], source: str) ->
 
     async with asyncio.timeout(RECALL_TIMEOUT), await connect(get_settings()) as conn:
         await _turn_log(conn, namespace, payload, source).close()
+        await start_if_due(conn, get_settings(), namespace)
 
 
 def read_transcript(payload: dict[str, Any]) -> list[str] | None:
@@ -299,13 +306,16 @@ async def session_end(namespace: str, payload: dict[str, Any], lines: list[str])
     """Log the transcript's new lines as a closed episode. Returns the steps logged."""
     memory = await _connect()
     try:
-        return await log_transcript(
+        logged = await log_transcript(
             memory,
             namespace,
             str(payload["session_id"]),
             lines,
             {"cwd": payload.get("cwd"), "end_reason": payload.get("reason")},
         )
+        async with memory.pool.connection() as conn:
+            await start_if_due(conn, memory.settings, namespace)
+        return logged
     finally:
         await memory.close()
 
