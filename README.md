@@ -371,6 +371,8 @@ as before.
   unless you name the project in it, and each project's files are consolidated on their own.
 - A session starts with your preferences and the files of its own project. Other projects' files are
   only listed, as not applying there. The agent is told where to save what holds only here.
+- "This repository has 2 spaces" is an exception for that project. Before a dream changes one of your
+  preferences because of a session in a project, it asks the model again whether you meant everywhere.
 
 Telling the two apart is up to the dream model, which now and then gets it wrong. To move an entry,
 `remfold edit` both files. Rules that earlier versions put in `preferences/` stay there until you

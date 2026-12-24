@@ -16,6 +16,7 @@ from remfold.projects import owner, slug_of_path
 EXTRACT_PROMPT_VERSION = "extract_v3"
 # Added to it for sessions that ran in a project. The benchmark's did not.
 EXTRACT_PROJECTS_PROMPT = "extract_projects_v1"
+SCOPE_PROMPT = "scope_v1"
 EVERYWHERE_FILE = "preferences/general.md"
 _RULES = ("preferences", "workflows")
 MAX_OUTPUT_TOKENS = 4_000  # a runaway reply fails fast instead of running to the timeout
@@ -96,6 +97,30 @@ class ProjectFinding(Finding):
             return self
         return self.model_copy(update={"file": project_file})
 
+    def changes_a_rule(self) -> bool:
+        """Whether it would replace something that holds in all projects."""
+        folder = self.file.strip().strip("`'\"").lstrip("/").split("/", 1)[0].lower()
+        return self.holds == "everywhere" and self.replaces is not None and folder in _RULES
+
+
+class RuleChange(BaseModel):
+    """The answer to whether a session changed a rule for all projects.
+
+    The verdict comes last, once the model has written down what was said. With
+    it first, gemma4 changed its answer with the ID of the session."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    quote: str = Field(description="The user's words about it, copied from the session.")
+    rule: Text = Field(min_length=1, description="What the user wants now, in one sentence.")
+    applies_to: Literal["this project", "all projects"]
+
+    @field_validator("applies_to", mode="before")
+    @classmethod
+    def _known_answer(cls, value: object) -> object:
+        everywhere = isinstance(value, str) and value.strip().lower() == "all projects"
+        return "all projects" if everywhere else "this project"
+
 
 class ProjectFindings(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -132,6 +157,35 @@ def with_found(memory: str, found: Sequence[Finding]) -> str:
         return memory
     lines = "\n".join(f"- {f.statement}" for f in found)
     return f"{memory}\n\n=== found earlier in this dream, not saved yet ===\n{lines}"
+
+
+async def check_rule_change(
+    chat: ChatModel, finding: ProjectFinding, batch: Sequence[SessionUnit]
+) -> tuple[ProjectFinding, Usage]:
+    """`finding`, which would replace a rule that holds in all projects, as that
+    or as the project's exception that it really is.
+
+    Asked for all findings at once, gemma4 took "this codebase indents with 2
+    spaces" for a change of the user's preference, and stated it wrong as well.
+    So this is asked again, alone, and what it says the user wants is used."""
+    # Without the headers: their IDs mean nothing here.
+    sessions = "\n\n".join(unit.text.partition("\n")[2] for unit in batch)
+    messages = [
+        {"role": "system", "content": load_prompt(SCOPE_PROMPT)},
+        {
+            "role": "user",
+            "content": f"<saved_rule>\n{finding.replaces}\n</saved_rule>\n\n"
+            f"<session>\n{sessions}\n</session>",
+        },
+    ]
+    try:
+        result = await chat.structured(messages, RuleChange, retries=1, max_tokens=500)
+    except InvalidReply as exc:
+        # Without an answer, the rule stays: an exception can do less harm.
+        return finding.model_copy(update={"holds": "here"}), exc.usage
+    holds = "everywhere" if result.value.applies_to == "all projects" else "here"
+    update = {"holds": holds, "statement": result.value.rule}
+    return finding.model_copy(update=update), result.usage
 
 
 async def extract(
@@ -186,11 +240,19 @@ async def extract(
         except LLMError as exc:
             exc.usage += usage  # that of the calls before it
             raise
-        found += [
-            (sessions, f.placed(project_file, projects, paths) if project_file else f)
-            for f in result.value.findings
-        ]
         usage += result.usage
+        for finding in result.value.findings:
+            if isinstance(finding, ProjectFinding) and project_file:
+                if finding.changes_a_rule():
+                    try:
+                        finding, used = await check_rule_change(chat, finding, batch)
+                    except LLMError as exc:
+                        exc.usage += usage
+                        raise
+                    usage += used
+                    calls += 1
+                finding = finding.placed(project_file, projects, paths)
+            found.append((sessions, finding))
     if failed and all(unit.episode_id in failed for batch in batches for unit in batch):
         raise LLMError(f"no usable reply for any session: {next(iter(failed.values()))}", usage)
     return ExtractResult(kept(), usage, calls, failed)
