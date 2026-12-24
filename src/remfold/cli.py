@@ -9,9 +9,15 @@ import math
 import os
 import sys
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from remfold import __version__
 from remfold.banner import print_banner
+
+if TYPE_CHECKING:
+    from uuid import UUID
+
+    from remfold.sdk.client import Remfold
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -486,6 +492,21 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
     return _run("backfill", go())
 
 
+async def _tell(memory: "Remfold", namespace: str, run_id: "UUID", *, seen: bool) -> None:
+    """Print which files a dream changed and how to undo it. Never raises: what
+    it is about has been done."""
+    from remfold.dream.notice import just_ended
+    from remfold.dream.review import ns_option
+
+    try:
+        text = await just_ended(memory.pool, namespace, run_id, seen=seen)
+    except Exception as exc:
+        print(f"remfold: can't tell what it changed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        text = f"To undo it: remfold rollback {ns_option(namespace)} --dream {run_id}"
+    if text:
+        print(text)
+
+
 def _cmd_dream(args: argparse.Namespace) -> int:
     if args.auto:
         if args.all or args.consolidate is not None or args.review is not None:
@@ -505,7 +526,6 @@ def _cmd_dream(args: argparse.Namespace) -> int:
     async def go() -> int:
         import psycopg
 
-        from remfold.dream.notice import mark_told
         from remfold.dream.review import changes_text, next_steps
         from remfold.inspect import report_summary
 
@@ -531,8 +551,9 @@ def _cmd_dream(args: argparse.Namespace) -> int:
                 print(report_summary(report))
                 if report.run and report.run.status == "proposed":
                     print(f"\n{changes_text(report.changes)}\n\n{next_steps(report.run)}")
-                elif report.run and sys.stdout.isatty():
-                    await mark_told(memory.pool, ns, report.run.id)
+                elif report.run:
+                    # Of one that cron ran, the next session tells as well.
+                    await _tell(memory, ns, report.run.id, seen=sys.stdout.isatty())
                 failed |= bool(report.run and report.run.status == "failed")
             await memory.flush(max_wait=120)  # embed the new memory lines before exiting
             return 1 if failed else 0
@@ -547,8 +568,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
         return _fail("review", "--redream goes with --discard")
 
     async def go() -> int:
-        from remfold.dream.notice import mark_told
-        from remfold.dream.review import ns_option, review_text
+        from remfold.dream.review import review_text
 
         ns = _namespace(args)
         dream = _uuid(args.dream) if args.dream else None
@@ -557,8 +577,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
             if args.approve:
                 run = await memory.approve_dream(ns, dream)
                 print(f"Approved dream {run.id}: {len(run.ops_applied)} operation(s) applied.")
-                print(f"To undo it: remfold rollback {ns_option(ns)} --dream {run.id}")
-                await mark_told(memory.pool, ns, run.id)
+                await _tell(memory, ns, run.id, seen=True)
                 await memory.flush(max_wait=120)
             elif args.discard:
                 run = await memory.discard_dream(ns, dream, redream=args.redream)

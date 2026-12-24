@@ -528,16 +528,22 @@ Known and left for later:
   - Why: dreams run in the background and change what every later session is told. When 0.1.9 replaced a preference (T46), nothing in the session said so.
   - Notes:
     - `src/remfold/dream/notice.py`. The session-start hook returns it as `systemMessage`, which Claude Code and Codex show to the user and keep from the model. So it costs no context.
-    - It says "text replaced" for a file that lost a line, and names `preferences/` first, as these hold everywhere.
-    - Told once in a namespace, also with sessions that start at the same time. The time of the last dream told of is in `remfold_meta`, so there is no migration. A dream in review is told of at every start, since no other runs until it is settled.
+    - It says "text replaced" for a file that lost a line, or "text moved" if the dream put the line in another file, and names `preferences/` first, as these hold everywhere. Several dreams are listed one by one, those that took text away first, since each is undone on its own.
+    - Told once in a namespace, also with sessions that start at the same time. The end of the last dream told of is in `remfold_meta`, so there is no migration. A dream in review is told of at every start, since no other runs until it is settled.
     - It quotes neither memory nor the error of a failed dream: the harness may keep it in a transcript, where `forget` does not look.
-    - Left for the next session: starts nobody sees (`claude -p`, which sets `CLAUDE_CODE_SESSION_ATTENDED=0`), and those after a compaction. A dream run by hand at a terminal is not told of again.
-  - Checked with Claude Code 2.1.358 and a dream by Mistral Small 4.
+    - Left for the next session: starts nobody sees (`claude -p`, which sets `CLAUDE_CODE_SESSION_ATTENDED=0`), and those after a compaction. `remfold dream` prints the same for its own dream, which at a terminal counts as told.
+  - Checked with Claude Code 2.1.358 and dreams by Mistral Small 4.
+  - A bug hunt before the merge found ten bugs, each reproduced first and now guarded in `tests/test_dream_notice.py`:
+    - Untold: the first dream after an install if the next session was more than a day later; one whose notice failed halfway; and one run by hand, which only printed how many operations it applied.
+    - Told wrongly: the undo command of the last dream when an earlier one had replaced the text; "text replaced" for text that was moved; a dream told of twice when another ended while two sessions started, or when one that changed nothing came before one run by hand.
+    - A locked mark held up the start of the session, and with it the memory prompt. A damaged one stopped all notices, and made `review --approve` report a failure after it had worked.
+    - A session that a dream could not read was not mentioned.
   - Known limits:
     - `CLAUDE_CODE_SESSION_ATTENDED` is not in Claude Code's docs. Without it, a script would use up the notice.
     - Not run in Codex, whose docs describe the same field. `codex exec` uses up the notice.
     - Not in the SDK adapters or the MCP server, which have no way to reach the user.
-    - Sessions that a dream had to skip are not mentioned; `remfold inspect --dream` shows them.
+    - A dream that rewords a line has replaced it, also if it says the same.
+  - Found on the way, not fixed: with one person in memory, Mistral took "my editor is Helix" for a fact about them (4 of 4 dreams), and wrote it in people/ana.md.
 
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 

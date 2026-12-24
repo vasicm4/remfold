@@ -2,8 +2,10 @@
 
 import asyncio
 import json
+import time
 from pathlib import Path
 
+import psycopg
 import pytest
 from psycopg_pool import AsyncConnectionPool
 
@@ -14,7 +16,7 @@ from remfold.core.episodes import EpisodeStore
 from remfold.core.fakes import FakeChat
 from remfold.core.files import FileStore
 from remfold.dream import notice
-from remfold.dream.notice import MAX_FILES, _files, mark_told, take_notice
+from remfold.dream.notice import MAX_FILES, _files, just_ended, meta_key, take_notice
 from remfold.dream.pipeline import Dreamer, DreamReport
 from remfold.dream.review import approve, discard
 from remfold.dream.rollback import rollback_dream
@@ -65,17 +67,33 @@ async def test_it_names_the_files_and_the_way_back(pool: AsyncConnectionPool) ->
     assert await take_notice(pool, NS) is None
 
 
-async def test_several_dreams_are_one_notice(pool: AsyncConnectionPool) -> None:
-    await dream(pool, *((f"Fact {n}", f"projects/p{n}.md") for n in range(MAX_FILES)))
-    await dream(pool, ("Be brief", "preferences/style.md"), ("More", "projects/p0.md"))
-    last = await dream(pool, ("Other", "projects/p1.md"))
+async def test_several_dreams_each_have_their_way_back(pool: AsyncConnectionPool) -> None:
+    await FileStore(pool).add(NS, "preferences/coding.md", "- Indent with tabs", reason="seed")
+    many = ((f"Fact {n}", f"projects/p{n}.md") for n in range(MAX_FILES + 2))
+    await dream(pool, *many)
+    bad = await dream(pool, ("2 spaces", "preferences/coding.md", "- Indent with tabs"))
     await dream(pool)  # changed nothing
+    second = await dream(pool, ("Ana likes tea", "people/ana.md"))
+    last = await dream(pool, ("Bo likes tea", "people/bo.md"))
     await dream(pool, ("Not yours", "projects/x.md"), ns="u2")
     text = await take_notice(pool, NS)
-    assert text.startswith("Remfold: 3 dreams changed 6 memory files: preferences/style.md (new)")
-    assert "1 more.\n" in text and "x.md" not in text
-    assert f"Undo the last: remfold rollback --namespace=u1 --dream {last.run.id}" in text
+    first, *dreams = text.split("\n- ")
+    assert first == "Remfold: 4 dreams changed your memory."
+    # The one that took text away, though it is not the last.
+    assert dreams[0] == (
+        "One changed 1 memory file: preferences/coding.md (text replaced).\n"
+        f"  See it:  remfold inspect --namespace=u1 --dream {bad.run.id}\n"
+        f"  Undo it: remfold rollback --namespace=u1 --dream {bad.run.id}"
+    )
+    assert str(last.run.id) in dreams[1] and str(second.run.id) in dreams[2]
+    assert dreams[3:] == ["1 more: remfold inspect --namespace=u1"]
     assert await take_notice(pool, NS) is None and "x.md" in await take_notice(pool, "u2")
+
+
+async def test_a_dream_with_many_files(pool: AsyncConnectionPool) -> None:
+    await dream(pool, *((f"Fact {n}", f"projects/p{n}.md") for n in range(MAX_FILES + 2)))
+    text = await take_notice(pool, NS)
+    assert "changed 7 memory files: projects/p0.md (new)" in text and ", 2 more.\n" in text
 
 
 async def test_sessions_that_start_at_once_say_it_once(pool: AsyncConnectionPool) -> None:
@@ -104,10 +122,96 @@ async def test_a_file_that_came_and_went(pool: AsyncConnectionPool) -> None:
     assert await take_notice(pool, NS) is None
 
 
+async def age(pool: AsyncConnectionPool, ago: str) -> None:
+    async with pool.connection() as conn:
+        await conn.execute("UPDATE dream_runs SET finished_at = finished_at - %s::interval", (ago,))
+
+
 async def test_not_what_is_long_past_when_it_is_new_here(pool: AsyncConnectionPool) -> None:
     await dream(pool, ("Be brief", "preferences/style.md"))
+    await age(pool, "2 days")
+    assert await take_notice(pool, NS) is None
+
+
+async def test_the_first_dream_is_told_of_after_a_long_break(pool: AsyncConnectionPool) -> None:
+    async with pool.connection() as conn:  # the session before it, a week ago
+        assert await take_notice(pool, NS) is None
+        await conn.execute(
+            "UPDATE remfold_meta SET value = (value::timestamptz - interval '7 days')::text "
+            "WHERE key = %s",
+            (meta_key(NS),),
+        )
+    await dream(pool, ("Be brief", "preferences/style.md"))
+    await age(pool, "3 days")
+    assert "style.md" in await take_notice(pool, NS)
+
+
+async def test_what_is_not_shown_is_kept(
+    pool: AsyncConnectionPool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await dream(pool, ("Be brief", "preferences/style.md"))
+    with monkeypatch.context() as patch:
+        patch.setattr(notice, "_LAST_TOLD", "SELECT nonsense, %s, %s")
+        with pytest.raises(psycopg.Error):
+            await take_notice(pool, NS)
+    assert "style.md" in await take_notice(pool, NS)
+
+
+@pytest.mark.parametrize("value", ["x", "", "2026-12-24", "2026-12-24T10:00:00"])
+async def test_a_damaged_mark(pool: AsyncConnectionPool, value: str) -> None:
     async with pool.connection() as conn:
-        await conn.execute("UPDATE dream_runs SET finished_at = now() - interval '2 days'")
+        await conn.execute("INSERT INTO remfold_meta VALUES (%s, %s)", (meta_key(NS), value))
+    await dream(pool, ("Be brief", "preferences/style.md"))
+    assert "style.md" in await take_notice(pool, NS)
+    assert await take_notice(pool, NS) is None
+
+
+async def test_one_that_starts_meanwhile_does_not_tell_it_again(
+    pool: AsyncConnectionPool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await dream(pool, ("a", "projects/a.md"))
+    ended, others = notice._ended, []
+
+    async def slow(*args: object) -> list:
+        runs = await ended(*args)
+        if not others:  # this one has looked, a dream ends, and another session starts
+            others.append(None)
+            await dream(pool, ("b", "projects/b.md"))
+            others.append(asyncio.create_task(take_notice(pool, NS)))
+            await asyncio.sleep(0.2)
+        return runs
+
+    monkeypatch.setattr(notice, "_ended", slow)
+    one = await take_notice(pool, NS)
+    other = await others[1]
+    assert "a.md" in one and "b.md" not in one
+    assert "b.md" in other and "a.md" not in other
+
+
+async def test_a_session_the_dream_could_not_read(pool: AsyncConnectionPool) -> None:
+    async def broken(*bad: str) -> DreamReport:
+        """A dream over one session more, whose replies for the `bad` ones are no JSON."""
+        await log_session(EpisodeStore(pool), NS, [("user", "fine " * 700)])
+
+        def reply(messages: list) -> str:
+            return "?" if any(b in messages[1]["content"] for b in bad) else '{"findings": []}'
+
+        return await Dreamer(pool, FakeChat([reply] * 30), max_input_chars=3000).dream(NS)
+
+    await log_session(EpisodeStore(pool), NS, [("user", "first " * 500)])
+    report = await broken("first")
+    assert report.run.status == "succeeded" and len(report.unusable) == 1
+    text = await take_notice(pool, NS)
+    assert text == (
+        "Remfold: the last dream could not read a session. The next one tries again.\n"
+        f"  See why: remfold inspect --namespace=u1 --dream {report.run.id}"
+    )
+    await broken("first")  # the same one again is no news
+    assert await take_notice(pool, NS) is None
+    await log_session(EpisodeStore(pool), NS, [("user", "second " * 400)])
+    await broken("first", "second")
+    assert "could not read a session" in await take_notice(pool, NS)
+    await broken()  # all is read now
     assert await take_notice(pool, NS) is None
 
 
@@ -151,14 +255,25 @@ async def test_a_dream_in_review_is_told_of_until_it_is_settled(pool: AsyncConne
 
 
 async def test_one_that_was_just_shown_is_not_told_again(pool: AsyncConnectionPool) -> None:
-    shown = await dream(pool, ("Be brief", "preferences/style.md"))
-    await mark_told(pool, NS, shown.run.id)
+    await dream(pool)  # changed nothing, so there is nothing to miss
+    shown = (await dream(pool, ("Be brief", "preferences/style.md"))).run.id
+    text = await just_ended(pool, NS, shown, seen=False)
+    assert text.startswith("It changed 1 memory file: preferences/style.md (new).\n")
+    assert f"Undo it: remfold rollback --namespace=u1 --dream {shown}" in text
+    assert await just_ended(pool, NS, shown, seen=True) == text
     assert await take_notice(pool, NS) is None
+    assert await just_ended(pool, NS, shown, seen=True) == text  # a session was faster
     # But it must not hide one from before that nobody has heard of.
     await dream(pool, ("Use tabs", "preferences/coding.md"))
-    shown = await dream(pool, ("Ana likes tea", "people/ana.md"))
-    await mark_told(pool, NS, shown.run.id)
-    assert "2 dreams changed 2 memory files" in await take_notice(pool, NS)
+    shown = (await dream(pool, ("Ana likes tea", "people/ana.md"))).run.id
+    await just_ended(pool, NS, shown, seen=True)
+    assert "2 dreams changed" in await take_notice(pool, NS)
+    # Nor one from after it.
+    shown = (await dream(pool, ("a", "projects/a.md"))).run.id
+    await dream(pool, ("b", "projects/b.md"))
+    await just_ended(pool, NS, shown, seen=True)
+    text = await take_notice(pool, NS)
+    assert "b.md" in text and "a.md" not in text
 
 
 async def test_forgetting_everything_leaves_no_trace(pool: AsyncConnectionPool) -> None:
@@ -174,19 +289,50 @@ async def test_forgetting_everything_leaves_no_trace(pool: AsyncConnectionPool) 
 
 
 def test_what_happened_to_a_file() -> None:
-    def files(*versions: tuple) -> dict[str, str]:
-        return _files([("run", "a.md", *v) for v in versions])
+    def a(*versions: tuple) -> str | None:
+        return _files([v if len(v) == 4 else ("a.md", *v) for v in versions]).get("a.md")
 
-    assert files(("update", "# A\n\n- x\n- y\n", "# A\n- x")) == {"a.md": ""}
-    assert files(("update", "- y\n", "- x\n")) == {"a.md": "text replaced"}
-    # It stays so, whatever a later dream adds.
-    assert files(("update", "- y", "- x"), ("update", "- y\n- z", "- y")) == {
-        "a.md": "text replaced"
-    }
-    assert files(("add", "- x", None), ("update", "- y", "- x")) == {"a.md": "new"}
-    assert files(("add", "- x", None), ("delete", "", "- x")) == {}
-    assert files(("delete", "", "- x")) == {"a.md": "removed"}
-    assert files(("delete", "", "- x"), ("add", "- y", None)) == {"a.md": "text replaced"}
+    assert a(("update", "# B\n\n- x\n- y\n", "# A\n- x")) == ""
+    assert a(("update", "- y\n", "- x\n")) == "text replaced"
+    assert a(("update", "- x", "#1 rule: be brief\n- x")) == "text replaced"
+    # It stays so whatever the dream adds later, and not if it is back.
+    assert a(("update", "- y", "- x"), ("update", "- y\n- z", "- y")) == "text replaced"
+    assert a(("update", "- y", "- x"), ("update", "- y\n- x", "- y")) == ""
+    # What it had only just written itself was not there before.
+    assert a(("update", "- x\n- y", "- x"), ("update", "- x\n- z", "- x\n- y")) == ""
+    assert a(("add", "- x", None), ("update", "- y", "- x")) == "new"
+    assert a(("add", "- x", None), ("delete", "", "- x")) is None
+    assert a(("delete", "", "- x")) == "removed"
+    assert a(("delete", "", "- x"), ("add", "- y", None)) == "text replaced"
+    # Split and merged files.
+    assert a(("update", "- x", "- x\n- y"), ("b.md", "add", "- y", None)) == "text moved"
+    assert a(("update", "- x", "- x\n- y"), ("b.md", "add", "- z", None)) == "text replaced"
+    assert a(("b.md", "update", "- z\n- x", "- z"), ("delete", "", "# A\n- x")) == (
+        "removed, its text moved"
+    )
+
+
+@pytest.mark.parametrize(
+    ("merged", "what"),
+    [
+        ("# Ana\n\n- Ana leads design\n- Indent with tabs", "removed, its text moved"),
+        ("# Ana\n\n- Ana leads design\n- Ana indents with tabs", "removed"),  # kept reworded
+    ],
+)
+async def test_files_that_a_dream_merged(pool: AsyncConnectionPool, merged: str, what: str) -> None:
+    files = FileStore(pool)
+    await files.add(NS, "preferences/coding.md", "# Coding\n\n- Indent with tabs", reason="seed")
+    await files.add(NS, "people/ana.md", "# Ana\n\n- Ana leads design", reason="seed")
+    await log_session(EpisodeStore(pool), NS, [("user", "hello")])
+    merge = {"op": "merge", "sources": ["preferences/coding.md", "people/ana.md"],
+             "target": "people/ana.md", "content": merged, "reason": "r"}  # fmt: skip
+    chat = FakeChat(['{"findings": []}', json.dumps({"ops": [merge]})])
+    report = await Dreamer(pool, chat).dream(NS, consolidate=True)
+    assert len(report.run.ops_applied) == 1
+    text = await take_notice(pool, NS)
+    assert f"2 memory files: preferences/coding.md ({what}), people/ana.md.\n" in text
+    await rollback_dream(files, NS, report.run.id)
+    assert "Indent with tabs" in (await files.read(NS, "preferences/coding.md")).content
 
 
 async def test_a_path_cannot_paint_over_the_terminal(pool: AsyncConnectionPool) -> None:
@@ -246,27 +392,70 @@ def test_it_can_be_turned_off(hook, monkeypatch) -> None:
 
 def test_a_problem_with_it_does_not_cost_the_session_its_memory(hook, monkeypatch) -> None:
     hook.failed()
-    monkeypatch.setattr(notice, "_RUNS", "SELECT nonsense")
+    monkeypatch.setattr(notice, "_RUNS", "SELECT nonsense, %s, %s")
     text, err = hook()
     assert text is None and "no notice of dreams" in err
 
 
+def test_a_lock_does_not_hold_up_the_session(hook, migrated_url) -> None:
+    hook.failed()
+    hook()
+    hook.failed()
+    with psycopg.connect(migrated_url) as other:
+        other.execute("DELETE FROM remfold_meta")
+        before = time.monotonic()
+        text, err = hook()
+        assert time.monotonic() - before < 5
+        assert text is None and "no notice of dreams: LockNotAvailable" in err
+        other.rollback()
+    assert "the last dream failed" in hook()[0]  # it is kept
+
+
 @pytest.mark.parametrize("terminal", [True, False])
 def test_a_dream_run_by_hand(hook, monkeypatch, capsys, migrated_url, terminal: bool) -> None:
-    """Whoever ran it at a terminal has seen how it went. Of one that cron ran, nobody has."""
-    sql(migrated_url, "INSERT INTO episodes (namespace, ended_at) VALUES ('u1', now())")
-    sql(migrated_url, "INSERT INTO steps (episode_id, seq, namespace, role, content) "
-                      "SELECT id, 0, 'u1', 'user', 'be brief' FROM episodes")  # fmt: skip
-    monkeypatch.setenv("REMFOLD_LLM_API_BASE", "http://127.0.0.1:1")
-    monkeypatch.setenv("REMFOLD_DREAM_MODEL", "ollama_chat/none")
-    monkeypatch.setenv("REMFOLD_LLM_RETRIES", "0")
+    """Whoever ran it at a terminal has seen what it changed. Of one that cron ran, nobody has."""
 
     async def flush(*_: object, **__: object) -> bool:  # there is no embedding model to wait for
         return True
 
+    replaced = finding(statement="2 spaces", file="preferences/coding.md",
+                       replaces="- Indent with tabs")  # fmt: skip
+    chat = FakeChat([json.dumps({"findings": [replaced.model_dump()]}), '{"ops": []}'])
     monkeypatch.setattr("remfold.sdk.client.Remfold.flush", flush)
+    monkeypatch.setattr("remfold.sdk.client.get_chat_model", lambda *_, **__: chat)
     monkeypatch.setattr("sys.stdout.isatty", lambda: terminal, raising=False)
-    get_settings.cache_clear()
-    assert main(["dream", "--namespace=u1"]) == 1
-    assert "failed" in capsys.readouterr().out
+    in_memory(migrated_url, "- Indent with tabs")
+    assert main(["dream", "--namespace=u1"]) == 0
+    out = capsys.readouterr().out
+    assert "It changed 1 memory file: preferences/coding.md (text replaced)." in out
+    assert "Undo it: remfold rollback --namespace=u1 --dream" in out
     assert bool(hook()[0]) is not terminal
+
+
+def in_memory(url: str, text: str) -> None:
+    """A memory file, and a session that waits for a dream."""
+
+    async def go() -> None:
+        async with AsyncConnectionPool(url, open=False, kwargs={"autocommit": True}) as pool:
+            await FileStore(pool).add(NS, "preferences/coding.md", text, reason="seed")
+            await log_session(EpisodeStore(pool), NS, [("user", "2 spaces")])
+
+    asyncio.run(go())
+
+
+def test_approving_does_not_fail_for_the_notice(hook, monkeypatch, capsys, migrated_url) -> None:
+    async def go() -> None:
+        async with AsyncConnectionPool(url, open=False, kwargs={"autocommit": True}) as pool:
+            await dream(pool, ("Be brief", "preferences/style.md"), review=True)
+
+    async def flush(*_: object, **__: object) -> bool:
+        return True
+
+    url = migrated_url
+    asyncio.run(go())
+    monkeypatch.setattr("remfold.sdk.client.Remfold.flush", flush)
+    monkeypatch.setattr(notice, "_RUNS", "SELECT nonsense, %s, %s")
+    assert main(["review", "--approve", "--namespace=u1"]) == 0
+    out, err = capsys.readouterr()
+    assert "Approved dream" in out and "To undo it: remfold rollback" in out
+    assert "can't tell what it changed" in err
