@@ -508,7 +508,20 @@ Known and left for later:
     - More calls: one consolidation for each project that changed, though each reads less.
     - The repository must still be there when the dream runs, on the same machine. Two with the same folder name share a file.
     - Entries that are in `preferences/` already are not moved.
-    - Not measured with the default local model, gemma4.
+    - The default local model, gemma4, filed 6 of 8 sessions as it should. One miss lost a preference, see T46.
+
+- [x] **T46 A project's exception does not overwrite a preference** · ← T45
+  - Done when "this codebase indents with 2 spaces" leaves the general "indent with tabs" alone with gemma4, and "from now on, in all my projects" still changes it
+  - Why: in 0.1.9, gemma4 called the first one a correction that holds "everywhere", so it replaced the preference, and no longer said tabs for any project.
+  - Notes:
+    - When a finding of a project session would replace text in `preferences/` or `workflows/`, the model is asked once more, about that alone (`check_rule_change`, `scope_v1`). Other findings cost no extra call. The statement is taken from that answer too, as gemma4 had also written the first one wrong ("indents with tabs").
+    - The verdict is the last field, after a quote and the rule. With the verdict first, gemma4 gave another answer when only the session's ID changed. The ID is no longer in the question either.
+    - Without a usable answer, the preference stays and the finding goes to the project.
+  - Measured: the question alone, on 10 made-up sentences, 5 of them not used for the prompt, 20 runs in all: gemma4 18, Mistral Small 4 20. Whole dreams of the failing session: 3 of 3 with gemma4, 2 of 2 with Mistral.
+  - Known limits:
+    - gemma4 took "no feat: prefix please, the maintainers write plain commit titles" for a change everywhere (the 2 misses).
+    - gemma4 sometimes writes the exception itself wrong: "use American English" for docs that are in British English.
+    - Only a finding that names the text it replaces is checked. One that is only added next to a preference is not.
 
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 

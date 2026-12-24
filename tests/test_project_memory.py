@@ -121,7 +121,7 @@ async def test_the_dream_is_told_the_project_of_each_session(
     assert other_system == load_prompt("extract_v3")
     assert "about one project, my-shop" in tidy and "projects/my-shop/testing.md" in tidy
     assert "blog" not in tidied
-    assert report.run.prompt_version == f"{PROMPT_VERSION}+projects_v1"
+    assert report.run.prompt_version == f"{PROMPT_VERSION}+projects_v2"
     # The rule only holds here, so it went in the project's file after all.
     [shop_file] = [f for f in await FileStore(pool).list_files(NS) if "blog" not in f.path]
     assert (shop_file.path, shop_file.content) == (
@@ -170,6 +170,54 @@ async def test_a_session_that_names_another_project_sees_its_file(
 def test_where_a_finding_goes(file: str, holds: str, kind: str, where: str) -> None:
     one = ProjectFinding.model_validate(found("x", file, holds, kind=kind))
     assert one.placed("projects/shop.md", {"shop", "blog"}, ["projects/falcon.md"]).file == where
+
+
+@pytest.mark.parametrize(
+    ("answers", "general", "project"),
+    [
+        # Not what the user wants, whatever extraction said: an exception.
+        (["this project"], "- Indent with tabs", "# My shop\n\n- shop has 2 spaces"),
+        # The user did change the rule. It is written as the check has it.
+        (["All projects "], "- shop has 2 spaces", None),
+        (["perhaps"], "- Indent with tabs", "# My shop\n\n- shop has 2 spaces"),
+        # No usable answer: the rule stays.
+        ([None, None], "- Indent with tabs", "# My shop\n\n- It has tabs"),
+    ],
+)
+async def test_a_session_in_a_project_seldom_changes_a_preference(
+    pool: AsyncConnectionPool, code: Path, answers: list, general: str, project: str | None
+) -> None:
+    files = await write(pool, preferences__coding="- Indent with tabs")
+    await log(pool, str(code / "My Shop"), "2 spaces, please")
+    wrong = found("It has tabs", "/preferences/coding.md", "everywhere", kind="correction",
+                  replaces="- Indent with tabs")  # fmt: skip
+    answer = {"quote": "2 spaces, please", "rule": "shop has 2 spaces"}
+    checks = [json.dumps(answer | {"applies_to": a}) if a else "?" for a in answers]
+    chat = FakeChat([json.dumps({"findings": [wrong]}), *checks, '{"ops": []}'])
+    report = await Dreamer(pool, chat).dream(NS)
+    assert report.run.status == "succeeded" and report.run.error is None
+    after = {f.path: f.content.strip() for f in await files.list_files(NS)}
+    assert after.get("preferences/coding.md") == general
+    assert after.get("projects/my-shop.md") == project
+    asked = chat.calls[1][1]["content"]
+    assert "- Indent with tabs" in asked and "2 spaces, please" in asked
+    assert "### Session" not in asked  # its ID changed the answer of a small model
+
+
+async def test_only_a_change_of_a_general_rule_is_asked_about(
+    pool: AsyncConnectionPool, code: Path
+) -> None:
+    await write(pool, preferences__coding="- Indent with tabs", people__ana="- Ana leads design")
+    await log(pool, str(code / "blog"), "hi")
+    findings = [
+        found("blog has spaces", "preferences/coding.md", "here", replaces="- Indent with tabs"),
+        found("Be brief", "preferences/style.md", "everywhere"),
+        found("Ana left", "people/ana.md", "everywhere", replaces="- Ana leads design"),
+    ]
+    chat = FakeChat([json.dumps({"findings": findings}), '{"ops": []}', '{"ops": []}'])
+    report = await Dreamer(pool, chat).dream(NS)
+    assert report.run.status == "succeeded" and report.run.error is None
+    assert not any("<saved_rule>" in call[1]["content"] for call in chat.calls)
 
 
 async def test_each_project_is_tidied_on_its_own(pool: AsyncConnectionPool, code: Path) -> None:

@@ -40,7 +40,7 @@ from remfold.dream.write import WRITE_RULES_VERSION, fallback_op, findings_to_op
 from remfold.projects import known_projects, main_file, project_slug
 
 PROMPT_VERSION = f"{EXTRACT_PROMPT_VERSION}+{WRITE_RULES_VERSION}+{CONSOLIDATE_PROMPT_VERSION}"
-PROJECTS_VERSION = "projects_v1"  # added to it if sessions ran in projects
+PROJECTS_VERSION = "projects_v2"  # added to it if sessions ran in projects
 
 
 @dataclass
