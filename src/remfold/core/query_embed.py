@@ -12,10 +12,11 @@ import json
 import math
 import os
 import urllib.request
+from collections.abc import Sequence
 from typing import Any
 
 from remfold.config import Settings
-from remfold.core.llm import LLMError, get_embedder, query_text
+from remfold.core.llm import EmbedKind, LLMError, get_embedder, query_text
 
 OLLAMA = "http://localhost:11434"
 # Provider: the endpoint, the variable with its key, and one that moves the endpoint.
@@ -74,3 +75,20 @@ async def embed_query(s: Settings, text: str, max_wait: float) -> list[float]:
             f"{s.embedding_model} returned {len(vector)} numbers, not {s.embedding_dim} finite ones"
         )
     return vector
+
+
+class QueryEmbedder:
+    """`embed_query` for a `Searcher`, which goes on by keyword if it fails:
+    `error` then says why."""
+
+    def __init__(self, s: Settings, max_wait: float) -> None:
+        self.settings, self.max_wait = s, max_wait
+        self.model, self.dim = s.embedding_model, s.embedding_dim
+        self.error: LLMError | None = None
+
+    async def embed(self, texts: Sequence[str], *, kind: EmbedKind = "query") -> list[list[float]]:
+        try:
+            return [await embed_query(self.settings, text, self.max_wait) for text in texts]
+        except LLMError as exc:
+            self.error = exc
+            raise

@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from remfold.config import Settings, get_settings
+from remfold.core.chunking import place_of
 from remfold.core.fakes import FakeEmbedder
 from remfold.plugins import build_memory_prompt
 from remfold.projects import project_of
@@ -16,7 +17,6 @@ from remfold.recall import (
     RecalledStep,
     check_cutoffs,
     line_cutoff,
-    place_of,
     was_told,
 )
 from remfold.sdk.client import Remfold

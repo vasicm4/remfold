@@ -27,7 +27,7 @@ from remfold.core.llm import Embedder, LLMError, ToolChatModel, get_chat_model
 from remfold.core.search import StepHit
 from remfold.dream.pipeline import DreamReport
 from remfold.sdk.client import Remfold
-from remfold.tools import TOOLS
+from remfold.tools import TOOLS, ToolSpec
 
 # LoCoMo: '1:56 pm on 8 May, 2023'. LongMemEval: '2023/05/20 (Sat) 02:21'.
 DATE_FORMATS = ("%I:%M %p on %d %B, %Y", "%I:%M %p on %d %b, %Y", "%Y/%m/%d (%a) %H:%M")
@@ -56,6 +56,18 @@ def transcript(session: Session) -> str:
     return "\n".join(f"{t.speaker}: {t.text}" for t in session.turns)
 
 
+# Came after the published results. No session of a benchmark is in a project, and
+# with these the tool agent would get other prompts, and new calls, for nothing.
+NOT_MEASURED = {"search_memory": ("project", "since", "until")}
+
+
+def _parameters(tool: ToolSpec) -> dict[str, Any]:
+    schema = tool.input_schema()
+    for name in NOT_MEASURED.get(tool.name, ()):
+        del schema["properties"][name]
+    return schema
+
+
 def tool_definitions() -> list[dict[str, Any]]:
     return [
         {
@@ -63,7 +75,7 @@ def tool_definitions() -> list[dict[str, Any]]:
             "function": {
                 "name": t.name,
                 "description": t.description,
-                "parameters": t.input_schema(),
+                "parameters": _parameters(t),
             },
         }
         for t in TOOLS

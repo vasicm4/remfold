@@ -7,6 +7,7 @@ worktrees of it, so the folder a session ran in says too little.
 import os
 import re
 from collections.abc import Collection, Iterable
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -123,6 +124,54 @@ def main_file(slug: str, paths: Iterable[str]) -> str:
         if path.count("/") == 1 and slug_of_path(path) == slug:
             return path
     return f"{FOLDER}/{slug}.md"
+
+
+@dataclass(frozen=True)
+class InProject:
+    """What a memory has of one project."""
+
+    folders: list[str]  # that its sessions ran in
+    files: list[int]  # the IDs of its memory files
+
+
+NAMED = 30  # how many projects a message lists
+
+
+class UnknownProject(ValueError):
+    def __init__(self, name: str, known: Collection[str]) -> None:
+        names = sorted(known)
+        more = f" and {len(names) - NAMED} more" if len(names) > NAMED else ""
+        there = f"it has {', '.join(names[:NAMED])}{more}" if names else "it has none"
+        super().__init__(f"memory has no project {name!r}; {there}")
+
+
+def folder_slug(folder: str) -> str:
+    """Like `project_slug`, but a folder without a repository has a name too."""
+    return project_slug(folder) or _slug(project_name(folder))
+
+
+async def in_project(conn: "AsyncConnection", namespace: str, name: str) -> InProject:
+    """The sessions and memory files of the project called `name`. Raises
+    `UnknownProject` if there is neither."""
+    wanted = _slug(name.strip().removesuffix(".git"))
+    cwds = await conn.execute(
+        "SELECT DISTINCT metadata->>'cwd' FROM episodes "
+        "WHERE namespace = %s AND metadata->>'cwd' <> ''",
+        (namespace,),
+    )
+    folders = {cwd: folder_slug(cwd) for (cwd,) in await cwds.fetchall()}
+    paths = await conn.execute(
+        "SELECT id, path FROM memory_files WHERE namespace = %s AND deleted_at IS NULL",
+        (namespace,),
+    )
+    files = {file: slug_of_path(path) for file, path in await paths.fetchall()}
+    known = {slug for slug in (*folders.values(), *files.values()) if slug}
+    if wanted not in known:
+        raise UnknownProject(name, known)
+    return InProject(
+        [cwd for cwd, slug in folders.items() if slug == wanted],
+        [file for file, slug in files.items() if slug == wanted],
+    )
 
 
 async def known_projects(conn: "AsyncConnection", namespace: str) -> frozenset[str]:

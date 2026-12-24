@@ -13,11 +13,15 @@ distances and text ranks, which are on unrelated scales.
 The keyword side ORs the query's words, so any shared word is a match. Rows
 not embedded yet are still found by keyword, and if the embedding model is
 down the search falls back to keywords alone rather than failing.
+
+A search can be narrowed to a project or to the sessions of some days. It then
+compares with every row that is left, not through the vector index: that looks
+at the closest rows of all memory first, and gives up when few of them fit.
 """
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Literal
 from uuid import UUID
 
@@ -25,8 +29,10 @@ from pgvector import Vector
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
+from remfold.core.chunking import places_of
 from remfold.core.episodes import Role
 from remfold.core.llm import Embedder, LLMError
+from remfold.projects import in_project
 
 log = logging.getLogger("remfold.search")
 
@@ -70,6 +76,7 @@ class ChunkHit:
     score: float
     vector_rank: int | None
     keyword_rank: int | None
+    under: str = ""  # the heading and list items it stands under
 
 
 Hit = StepHit | ChunkHit
@@ -77,16 +84,16 @@ Hit = StepHit | ChunkHit
 # One candidate query per store and per side. Each runs on its own table, so it
 # can use that table's HNSW or GIN index; the two are then ranked together.
 _VEC_SOURCE = """
-    (SELECT '{kind}'::text AS kind, id, embedding <=> %(emb)s AS dist
+    (SELECT '{kind}'::text AS kind, id, embedding <=> %(emb)s::vector AS dist
      FROM {table}
-     WHERE %(emb)s::vector IS NOT NULL AND namespace = %(ns)s AND embedding IS NOT NULL
-     ORDER BY embedding <=> %(emb)s
+     WHERE %(emb)s::vector IS NOT NULL AND namespace = %(ns)s AND embedding IS NOT NULL{only}
+     ORDER BY {order}
      LIMIT %(n)s)"""
 
 _KW_SOURCE = """
     (SELECT '{kind}'::text AS kind, id, ts_rank_cd(tsv, remfold_or_query(%(q)s)) AS r
      FROM {table}
-     WHERE namespace = %(ns)s AND tsv @@ remfold_or_query(%(q)s)
+     WHERE namespace = %(ns)s AND tsv @@ remfold_or_query(%(q)s){only}
      ORDER BY r DESC, id DESC
      LIMIT %(n)s)"""
 
@@ -147,15 +154,38 @@ _SOURCES: dict[Scope, tuple[tuple[str, str], ...]] = {
 }
 
 
-def _search_sql(scope: Scope) -> str:
+# Which rows a search is narrowed to. The days are those that hits are shown with.
+_ONLY_PROJECT = {
+    "step": " AND episode_id IN (SELECT id FROM episodes"
+    " WHERE namespace = %(ns)s AND metadata->>'cwd' = ANY (%(folders)s))",
+    "chunk": " AND file_id = ANY (%(files)s)",
+}
+_SINCE = " AND (created_at AT TIME ZONE 'UTC')::date >= %(since)s"
+_UNTIL = " AND (created_at AT TIME ZONE 'UTC')::date <= %(until)s"
+
+
+def _search_sql(scope: Scope, project: bool, since: bool, until: bool) -> str:
     sources = _SOURCES[scope]
+    only = {
+        kind: (_ONLY_PROJECT[kind] if project else "")
+        + (_SINCE if since else "")
+        + (_UNTIL if until else "")
+        for kind, _ in sources
+    }
+    distance = "embedding <=> %(emb)s::vector"
+    # The index can't give this order, so every row that is left is compared.
+    order = f"({distance}) + 0" if project or since or until else distance
     return _SEARCH.format(
-        vec_sources=" UNION ALL ".join(_VEC_SOURCE.format(kind=k, table=t) for k, t in sources),
-        kw_sources=" UNION ALL ".join(_KW_SOURCE.format(kind=k, table=t) for k, t in sources),
+        vec_sources=" UNION ALL ".join(
+            _VEC_SOURCE.format(kind=k, table=t, only=only[k], order=order) for k, t in sources
+        ),
+        kw_sources=" UNION ALL ".join(
+            _KW_SOURCE.format(kind=k, table=t, only=only[k]) for k, t in sources
+        ),
     )
 
 
-def _hit(row: dict[str, Any]) -> Hit:
+def _hit(row: dict[str, Any], places: dict[int, dict[int, str]]) -> Hit:
     ranks = {
         "score": row["score"],
         "vector_rank": row["vector_rank"],
@@ -179,6 +209,7 @@ def _hit(row: dict[str, Any]) -> Hit:
         line_end=row["line_end"],
         text=row["text"],
         updated_at=row["updated_at"],
+        under=places.get(row["file_id"], {}).get(row["line_start"], ""),
         **ranks,
     )
 
@@ -197,21 +228,34 @@ class Searcher:
         self.candidates = candidates
         self.rrf_k = rrf_k
 
-    async def _query_vector(self, query: str) -> Vector | None:
+    async def _query_vector(self, query: str) -> str | None:
         try:
             [vec] = await self.embedder.embed([query], kind="query")
         except LLMError:
             log.warning("query embedding failed; searching by keyword only", exc_info=True)
             return None
-        return Vector(vec)
+        return Vector(vec).to_text()  # so that any connection will do
 
     async def search(
-        self, namespace: str, query: str, *, scope: Scope = "all", k: int = 10
+        self,
+        namespace: str,
+        query: str,
+        *,
+        scope: Scope = "all",
+        k: int = 10,
+        project: str | None = None,
+        since: date | None = None,
+        until: date | None = None,
     ) -> list[Hit]:
         """The `k` best matches for `query` in `namespace`.
 
         `scope` picks the stores: past session steps ("episodic"), lines of
         memory files ("derived"), or both ranked together ("all").
+
+        `project`, the name of a repository's folder, keeps what was said in it
+        and its own memory files. `since` and `until`, both included, keep what
+        was said on those days (in UTC). Lines of files have no date, so with
+        either only sessions are searched.
         """
         if scope not in _SOURCES:
             raise ValueError(f"scope must be one of {', '.join(SCOPES)}, not {scope!r}")
@@ -219,6 +263,12 @@ class Searcher:
             raise ValueError("query must not be empty")
         if k < 1:
             raise ValueError("k must be at least 1")
+        if since or until:
+            if scope == "derived":
+                raise ValueError("memory files have no dates; leave out since and until")
+            if since and until and since > until:
+                raise ValueError(f"since ({since}) is after until ({until})")
+            scope = "episodic"
         emb = await self._query_vector(query)
         params = {
             "ns": namespace,
@@ -227,12 +277,29 @@ class Searcher:
             "n": min(max(self.candidates, k), MAX_CANDIDATES),
             "k": self.rrf_k,
             "limit": k,
+            "since": since,
+            "until": until,
         }
         async with self.pool.connection() as conn, conn.transaction():
             await conn.execute(HNSW_SETTINGS, (str(max(40, params["n"])),))
+            if project is not None:
+                of = await in_project(conn, namespace, project)
+                params |= {"folders": of.folders, "files": of.files}
+            sql = _search_sql(scope, project is not None, since is not None, until is not None)
             cur = conn.cursor(row_factory=dict_row)
-            await cur.execute(_search_sql(scope), params)
-            return [_hit(row) for row in await cur.fetchall()]
+            await cur.execute(sql, params)
+            rows = await cur.fetchall()
+            lines: dict[int, list[int]] = {}
+            for row in rows:
+                if row["kind"] == "chunk":
+                    lines.setdefault(row["file_id"], []).append(row["line_start"])
+            places: dict[int, dict[int, str]] = {}
+            if lines:
+                found = await conn.execute(
+                    "SELECT id, content FROM memory_files WHERE id = ANY (%s)", (list(lines),)
+                )
+                places = {id: places_of(text, lines[id]) for id, text in await found.fetchall()}
+        return [_hit(row, places) for row in rows]
 
     async def search_steps(self, namespace: str, query: str, k: int = 10) -> list[StepHit]:
         """The `k` past steps in `namespace` that best match `query`."""

@@ -591,8 +591,29 @@ Known and left for later:
     - Rules that hold for all work are found worst ("write a script" and the /tmp rule: 0.578 with nomic). They belong in `preferences/`, which goes into the session prompt first.
     - Not run in Codex, which was not installed.
     - A line and the message it was taken from may both be recalled.
-    - What `search_memory` finds in a file is still shown without what it stands under. The agent can fetch the file.
+    - ~~What `search_memory` finds in a file is still shown without what it stands under.~~ Fixed in T50.
     - `remfold calibrate` measures messages only. For a model with no cutoff of its own for lines, that of messages is used.
+
+- [x] **T50 `remfold search`:** search memory from the terminal, and narrow a search to a project or to some days, for the agent too · ← T45, T49
+  - Done when `remfold search` finds what `search_memory` finds; the real Claude Code answers "what did we decide last week in this project" with one narrowed search; a narrowed search finds everything that fits, however large the rest of memory is; and the benchmark's agent gets the same tools as before
+  - Why: only an agent could search. And it could not ask for a time or a project, so newer decisions came mixed with old ones, and with those of other repositories.
+  - Notes:
+    - `Searcher.search` takes `project`, `since` and `until`, `search_memory` the same, and `remfold search` calls that tool. No migration.
+    - The filters are in the query, before its limits. A narrowed search compares with every row that is left, as the vector index looks at the closest rows of all memory and gives up when few of them fit. A plain search still uses the index.
+    - Lines of files have no dates. With a date, only sessions are searched, and the result says so; asking for files and a date is an error.
+    - A project is known by its name, as in `projects/<name>.md`. One that memory doesn't have is an error that lists those it has, so an agent can correct itself.
+    - A line of a file is shown with what it stands under, as in recall: `place_of` moved to `core/chunking.py`.
+    - `remfold inspect --session ID` shows a session that a search found.
+    - The benchmark's agent doesn't get the new arguments (`NOT_MEASURED`): they would change its prompts and with them the published results. A test compares its tools with those of 0.1.12.
+  - Checked with nomic-embed-text and the real Claude Code: asked what was decided last week in this project, it searched once, with the project and the dates, and gave the newer of two decisions. `remfold search` takes 0.26 s. In 30,000 messages: a project of 15 in 0.005 s, one of 6,000 in 0.04 s, all by date in 0.15 s.
+  - Bugs found before the merge, each with a test:
+    - `--project /` has no name, so everything was searched as if no project had been given.
+    - 50 matches in a file of 10,000 lines took 1.75 s, as the file was read again for each; now 0.14 s.
+    - The command's connection didn't know the vector type, so its searches failed.
+  - Known limits:
+    - Repositories whose folders have the same name are one project, as in `projects/`.
+    - Without git, a project is the very folder a session ran in, not those below it.
+    - Days are in UTC, so late or early hours can be on the day next to yours.
 
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 
