@@ -27,17 +27,20 @@ from remfold.dream.apply import ApplyResult, apply_ops
 from remfold.dream.consolidate import (
     CONSOLIDATE_PROMPT_VERSION,
     SPLIT_CHARS,
+    groups,
     needs_consolidation,
     propose_consolidation,
 )
-from remfold.dream.context import render_memory, session_batches, session_units, shown_in_full
+from remfold.dream.context import render_memory_for, session_batches, session_units, shown_in_full
 from remfold.dream.extract import EXTRACT_PROMPT_VERSION, Finding, extract
 from remfold.dream.ops import AddOp, Operation, UpdateOp
 from remfold.dream.review import FileChange, changes_between, make_proposal
 from remfold.dream.runs import DreamRun, DreamRunStore
 from remfold.dream.write import WRITE_RULES_VERSION, fallback_op, findings_to_ops
+from remfold.projects import known_projects, main_file, project_slug
 
 PROMPT_VERSION = f"{EXTRACT_PROMPT_VERSION}+{WRITE_RULES_VERSION}+{CONSOLIDATE_PROMPT_VERSION}"
+PROJECTS_VERSION = "projects_v1"  # added to it if sessions ran in projects
 
 
 @dataclass
@@ -52,6 +55,7 @@ class DreamReport:
     proposal: dict[str, Any] | None = None  # review mode: what is saved, and what it would do
     changes: list[FileChange] = field(default_factory=list)
     skipped: str | None = None  # why nothing ran: no new sessions, or another dream
+    projects: frozenset[str] = frozenset()  # those that this memory's sessions ran in
 
 
 @asynccontextmanager
@@ -147,7 +151,10 @@ class Dreamer:
             report.skipped = "no new sessions"
             return
         report.episodes = [e.id for e in episodes]
-        run = await self.runs.start(ns, model=self.chat.model, prompt_version=PROMPT_VERSION)
+        async with self.pool.connection() as conn:
+            report.projects = await known_projects(conn, ns)
+        version = f"{PROMPT_VERSION}+{PROJECTS_VERSION}" if report.projects else PROMPT_VERSION
+        run = await self.runs.start(ns, model=self.chat.model, prompt_version=version)
         report.run = run
         try:
             if episodes:
@@ -173,7 +180,7 @@ class Dreamer:
             consolidate is None and needs_consolidation(files, report.applied, self.split_chars)
         ):
             try:
-                await self._consolidate(report, run.id, files, review)
+                await self._consolidate(report, run.id, files, review, everything=bool(consolidate))
             except LLMError as exc:
                 # The new facts are in; tidying can wait for the next dream.
                 await self.runs.add_usage(run.id, exc.usage.tokens_in, exc.usage.tokens_out)
@@ -207,13 +214,21 @@ class Dreamer:
 
     async def _extract(self, report: DreamReport, run_id: UUID) -> None:
         ns = report.namespace
-        units = []
+        files = await self.files.list_files(ns)
+        units, memory = [], {}
         for episode_id in report.episodes:
             transcript = await self.episodes.fetch_transcript(ns, episode_id)
-            units += session_units(transcript, self.max_input_chars)
-        memory = render_memory(await self.files.list_files(ns), self.memory_chars)
+            project = project_slug(transcript.episode.metadata.get("cwd"))
+            project_file = main_file(project, [f.path for f in files]) if project else None
+            units += session_units(transcript, self.max_input_chars, project_file)
+            memory[episode_id] = render_memory_for(
+                transcript, files, self.memory_chars, project, report.projects
+            )
 
-        extracted = await extract(self.chat, memory, session_batches(units, self.max_input_chars))
+        batches = session_batches(units, self.max_input_chars)
+        extracted = await extract(
+            self.chat, memory, batches, report.projects, [f.path for f in files]
+        )
         await self.runs.add_usage(run_id, extracted.usage.tokens_in, extracted.usage.tokens_out)
         report.findings = extracted.findings
         report.unusable = extracted.failed
@@ -227,7 +242,7 @@ class Dreamer:
     async def _apply_findings(self, batch: FileBatch, report: DreamReport, run_id: UUID) -> None:
         # Against memory as it is now, under the lock: the model calls take
         # a while, and an agent may have changed the text a finding replaces.
-        ops = findings_to_ops(report.findings, await batch.list_files())
+        ops = findings_to_ops(report.findings, await batch.list_files(), report.projects)
         result = await apply_ops(
             self.files, report.namespace, ops, dream_run_id=run_id, batch=batch
         )
@@ -282,25 +297,41 @@ class Dreamer:
         return after
 
     async def _consolidate(
-        self, report: DreamReport, run_id: UUID, files: list[MemoryFile], review: bool
+        self,
+        report: DreamReport,
+        run_id: UUID,
+        files: list[MemoryFile],
+        review: bool,
+        *,
+        everything: bool,
     ) -> None:
         if not files:
             return
-        proposal = await propose_consolidation(
-            self.chat,
+        ops: list[Operation] = []
+        seen: list[MemoryFile] = []
+        for group in groups(
             files,
             report.applied,
-            memory_chars=self.memory_chars,
+            report.projects,
             split_chars=self.split_chars,
-        )
-        await self.runs.add_usage(run_id, proposal.usage.tokens_in, proposal.usage.tokens_out)
-        seen = shown_in_full(files, self.memory_chars)
-        if review:
-            await self._preview(report, run_id, proposal.ops, seen)
-        else:
-            report.consolidated = await self._apply_consolidation(
-                report, run_id, proposal.ops, seen
+            everything=everything,
+        ):
+            proposal = await propose_consolidation(
+                self.chat,
+                group.files,
+                group.applied,
+                memory_chars=self.memory_chars,
+                split_chars=self.split_chars,
+                project=group.project,
+                projects=report.projects,
             )
+            await self.runs.add_usage(run_id, proposal.usage.tokens_in, proposal.usage.tokens_out)
+            ops += proposal.ops
+            seen += shown_in_full(group.files, self.memory_chars)
+        if review:
+            await self._preview(report, run_id, ops, seen)
+        else:
+            report.consolidated = await self._apply_consolidation(report, run_id, ops, seen)
 
     async def _apply_consolidation(
         self,

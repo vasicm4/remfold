@@ -205,8 +205,9 @@ serves the same over streamable HTTP on `127.0.0.1:8765/mcp`.
 
 An MCP server only answers tool calls. The hooks do the rest:
 
-- `remfold hook session-start` adds the usage instructions and the
-  `memory.md` index to the session's context.
+- `remfold hook session-start` adds the usage instructions, the `memory.md`
+  index and short files to the session's context: your preferences, and those
+  of [the project](#memory-of-one-project) you are in.
 - `remfold hook user-prompt` adds what earlier sessions said about the prompt
   you just wrote. See [Automatic recall](#automatic-recall).
 - `remfold hook session-end` logs the transcript as an episode. A resumed
@@ -312,6 +313,9 @@ result = await agent.ainvoke({"messages": [*messages, ("user", text)]})
 
 Log the prompt without that context, or it is recalled again as if it had been said.
 
+If your agent works in a repository, pass its folder as `session(metadata={"cwd": folder})`, to use
+the [memory of that project](#memory-of-one-project).
+
 ## Dreaming
 
 Dreaming folds finished sessions into the memory files, offline. A dream has three passes:
@@ -355,6 +359,23 @@ waits for it.
 If you set Remfold up before 0.1.7, run `remfold setup claude-code` again to turn it on. You don't
 need `remfold worker` as well, unless your sessions come from the SDK.
 
+### Memory of one project
+
+What holds in one project only is kept in a file of its own, `projects/<name>.md`, and in the folder
+`projects/<name>/`. A project is a git repository, named after its folder; sessions elsewhere work
+as before.
+
+- A dream knows which project each session ran in. "Use pnpm" goes in that project's file, "keep
+  your answers short" or "in all my projects, ..." in `preferences/`.
+- Projects don't touch each other: a session is dreamed without the text of other projects' files,
+  unless you name the project in it, and each project's files are consolidated on their own.
+- A session starts with your preferences and the files of its own project. Other projects' files are
+  only listed, as not applying there. The agent is told where to save what holds only here.
+
+Telling the two apart is up to the dream model, which now and then gets it wrong. To move an entry,
+`remfold edit` both files. Rules that earlier versions put in `preferences/` stay there until you
+do. Two repositories with the same folder name share a file.
+
 ### Review a dream before it changes memory
 
 ```bash
@@ -372,6 +393,25 @@ Python: `memory.dream(ns, review=True)`, `memory.review(ns)`, `memory.approve_dr
 `memory.discard_dream(ns)`.
 
 The worker also closes sessions idle for `REMFOLD_EPISODE_IDLE_HOURS` (default 12), so a crashed agent's session still gets dreamed. From Python, call `await memory.dream("alice")`.
+
+## Change memory by hand
+
+```bash
+remfold edit preferences/coding.md      # in $EDITOR; a path that is not there yet makes a new file
+remfold edit old/notes.md --delete      # remove a file
+remfold import ./memory                 # what it would import from a folder of markdown files
+remfold import ./memory --yes           # import them
+remfold import CLAUDE.md --to preferences/coding.md --yes
+```
+
+Each change is a version by `user` in the file's history (`remfold inspect <path>`), with the
+`--reason` you give. If an agent or a dream changes the file while you edit it, nothing is
+overwritten: `edit` says so, and where it kept your text.
+
+`import` is the way back from `export`, and a start from notes you already have. A folder's files
+keep their paths (`--to` puts them in a folder of memory). Files that memory has with another text
+are left alone unless you add `--replace`, and files that only memory has are never touched.
+Secrets in what you import are not masked, but you are warned about those it recognises.
 
 ## Forgetting
 

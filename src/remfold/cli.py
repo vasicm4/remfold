@@ -1,7 +1,7 @@
 """Command-line entry point:
 
 remfold init | setup | doctor | mcp | hook | backfill | dream | review | worker | inspect |
-rollback | forget | export | recall | calibrate
+edit | rollback | forget | export | import | recall | calibrate
 """
 
 import argparse
@@ -164,6 +164,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     inspect.set_defaults(func=_cmd_inspect)
 
+    edit = sub.add_parser("edit", help="change a memory file in your editor")
+    _ns_arg(edit)
+    edit.add_argument(
+        "path", type=_given, help="a memory file, such as preferences/coding.md; may be a new one"
+    )
+    edit.add_argument("--reason", type=_given, help="why, for the file's history")
+    edit.add_argument("--delete", action="store_true", help="remove the file from memory instead")
+    edit.set_defaults(func=_cmd_edit)
+
     rollback = sub.add_parser("rollback", help="undo a dream")
     _ns_arg(rollback)
     rollback.add_argument("--dream", metavar="ID", required=True)
@@ -196,6 +205,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     export.add_argument("--force", action="store_true", help="write into a non-empty directory")
     export.set_defaults(func=_cmd_export)
+
+    import_ = sub.add_parser("import", help="bring markdown files into memory")
+    _ns_arg(import_)
+    import_.add_argument(
+        "source", type=_given, help="a folder, such as an export, or one markdown file"
+    )
+    import_.add_argument(
+        "--to",
+        type=_given,
+        metavar="PATH",
+        help="where in memory: the path for a file, or the folder to put a folder's files in",
+    )
+    import_.add_argument(
+        "--replace", action="store_true", help="overwrite files that memory has with another text"
+    )
+    import_.add_argument(
+        "--yes", action="store_true", help="import; without it, only show what would change"
+    )
+    import_.set_defaults(func=_cmd_import)
     return parser
 
 
@@ -383,7 +411,9 @@ def _run(command: str, coro) -> int:  # noqa: ANN001
     from remfold.dream.review import NoProposal, StaleProposal
     from remfold.dream.rollback import RollbackConflict
     from remfold.dream.runs import DreamRunNotFound
+    from remfold.edit import EditError
     from remfold.export import ExportError
+    from remfold.importer import ImportSourceError
 
     try:
         return asyncio.run(coro)
@@ -397,7 +427,9 @@ def _run(command: str, coro) -> int:  # noqa: ANN001
         RollbackConflict,
         NoProposal,
         StaleProposal,
+        EditError,
         ExportError,
+        ImportSourceError,
         MemoryFileError,
         MigrationError,
         LLMError,
@@ -633,6 +665,60 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     return _run("inspect", go())
 
 
+def _cmd_edit(args: argparse.Namespace) -> int:
+    from remfold.edit import DEFAULT_REASON, Draft, open_file, save
+
+    reason = args.reason or DEFAULT_REASON
+
+    async def delete(ns: str) -> int:
+        from remfold.core.files import ChangedBy
+
+        memory = await _connect()
+        try:
+            path, text = await open_file(memory.files, ns, args.path)
+            if text is None:
+                return _fail("edit", f"no memory file at {path!r}")
+            await memory.files.delete(ns, path, reason=reason, changed_by=ChangedBy.USER)
+            print(f"Removed {path}. Its history keeps the text; `remfold forget` erases it.")
+            return 0
+        finally:
+            await memory.close()
+
+    async def go() -> int:
+        ns = _namespace(args)
+        if args.delete:
+            return await delete(ns)
+        memory = await _connect()
+        try:
+            path, before = await open_file(memory.files, ns, args.path)
+        finally:
+            await memory.close()  # the editor may stay open for hours
+
+        draft = Draft(path, before or "")
+        try:
+            draft.edit()
+            if not draft.changed():
+                print(f"No change to {path}. (An editor that opens in the background has to be")
+                print("told to wait, as in EDITOR='code --wait'.)")
+                return 0
+            memory = await _connect(run_worker=True)
+            try:
+                file = await save(memory.files, ns, path, before, draft.text(), reason)
+                draft.remove()
+                print(f"Saved {file.path} (version {file.version}).")
+                await memory.flush(max_wait=120)
+                return 0
+            finally:
+                await memory.close()
+        finally:
+            if draft.worth_keeping():
+                print(f"What you wrote is in {draft.file}", file=sys.stderr)
+            else:
+                draft.remove()
+
+    return _run("edit", go())
+
+
 def _cmd_rollback(args: argparse.Namespace) -> int:
     async def go() -> int:
         from remfold.dream.rollback import rollback_dream
@@ -716,6 +802,33 @@ def _cmd_export(args: argparse.Namespace) -> int:
         return 0
 
     return _run("export", run())
+
+
+def _cmd_import(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from remfold.importer import find_sources, import_files, report_text
+
+    source = Path(args.source).expanduser()
+
+    async def go() -> int:
+        ns = _namespace(args)
+        sources, skipped = find_sources(source, args.to)
+        memory = await _connect(run_worker=args.yes, init_schema=args.yes)
+        try:
+            report = await import_files(
+                memory.files, ns, sources, replace=args.replace, dry_run=not args.yes
+            )
+            report.skipped = skipped
+            print(f"Namespace {ns}, from {args.source}:")
+            print(report_text(report))
+            if report.written and args.yes:
+                await memory.flush(max_wait=120)
+            return 1 if report.refused else 0
+        finally:
+            await memory.close()
+
+    return _run("import", go())
 
 
 def _cmd_init(args: argparse.Namespace) -> int:

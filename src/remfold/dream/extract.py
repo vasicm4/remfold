@@ -1,7 +1,7 @@
 """Dream pass 1, extract: from new sessions and the current memory, decide
 what is worth remembering and which file it belongs in."""
 
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, get_args
 from uuid import UUID
@@ -11,8 +11,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from remfold.core.llm import ChatModel, InvalidReply, LLMError, Usage
 from remfold.dream.context import SessionUnit, load_prompt
 from remfold.dream.ops import Text
+from remfold.projects import owner, slug_of_path
 
 EXTRACT_PROMPT_VERSION = "extract_v3"
+# Added to it for sessions that ran in a project. The benchmark's did not.
+EXTRACT_PROJECTS_PROMPT = "extract_projects_v1"
+EVERYWHERE_FILE = "preferences/general.md"
+_RULES = ("preferences", "workflows")
 MAX_OUTPUT_TOKENS = 4_000  # a runaway reply fails fast instead of running to the timeout
 
 
@@ -52,6 +57,52 @@ class Findings(BaseModel):
     findings: list[Finding] = Field(default_factory=list)
 
 
+class ProjectFinding(Finding):
+    """A finding from a session that ran in a project."""
+
+    holds: Literal["here", "everywhere"] = Field(
+        description="Whether it holds in this project only, or wherever the user works."
+    )
+
+    @field_validator("holds", mode="before")
+    @classmethod
+    def _known_scope(cls, value: object) -> object:
+        # Kept to one project, a rule can do no harm in the others.
+        everywhere = isinstance(value, str) and value.strip().lower() == "everywhere"
+        return "everywhere" if everywhere else "here"
+
+    def placed(
+        self, project_file: str, projects: Collection[str] = (), paths: Collection[str] = ()
+    ) -> Finding:
+        """With the project's file if it only holds there, and out of it if it is
+        a wish for everywhere. `paths` are the memory files there are, which it
+        stays in, as it does in that of another one of `projects`.
+
+        The model is not told the project's file. It says what a finding is about,
+        by the file it picks, and how far it holds, and does both well. Told to
+        put some findings in the project's file, it also put people and the
+        user's own plans there."""
+        path = self.file.strip().strip("`'\"").lstrip("/")
+        folder, own = path.split("/", 1)[0].lower(), slug_of_path(project_file)
+        if slug_of_path(path) == own:
+            wish = self.holds == "everywhere" and self.kind == "preference"
+            return self.model_copy(update={"file": EVERYWHERE_FILE}) if wish else self
+        elsewhere = (
+            folder == "people"
+            or owner(path, projects) is not None
+            or (folder not in _RULES and (path in paths or f"{path}.md" in paths))
+        )
+        if self.holds == "everywhere" or elsewhere:
+            return self
+        return self.model_copy(update={"file": project_file})
+
+
+class ProjectFindings(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    findings: list[ProjectFinding] = Field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class ExtractResult:
     findings: list[Finding]
@@ -62,8 +113,11 @@ class ExtractResult:
 
 def extract_messages(memory: str, batch: Sequence[SessionUnit]) -> list[dict[str, str]]:
     sessions = "\n\n".join(unit.text for unit in batch)
+    prompt = load_prompt(EXTRACT_PROMPT_VERSION)
+    if batch[0].project_file:
+        prompt = prompt.rstrip("\n") + load_prompt(EXTRACT_PROJECTS_PROMPT)
     return [
-        {"role": "system", "content": load_prompt(EXTRACT_PROMPT_VERSION)},
+        {"role": "system", "content": prompt},
         {
             "role": "user",
             "content": f"<memory>\n{memory}\n</memory>\n\n<sessions>\n{sessions}\n</sessions>",
@@ -81,11 +135,19 @@ def with_found(memory: str, found: Sequence[Finding]) -> str:
 
 
 async def extract(
-    chat: ChatModel, memory: str, batches: Sequence[Sequence[SessionUnit]]
+    chat: ChatModel,
+    memory: str | Mapping[UUID, str],
+    batches: Sequence[Sequence[SessionUnit]],
+    projects: Collection[str] = (),
+    paths: Collection[str] = (),
 ) -> ExtractResult:
     """One extract call per batch of session units, in order. Each call sees
     `memory` and the findings of the calls before it. Findings are returned
     in order.
+
+    `memory` may be another text for each session, by its ID. The sessions of a
+    batch have to be of one project then. Of `projects`, a call only sees what
+    was found for its own. `paths` are the memory files there are.
 
     A session the model keeps answering with invalid JSON is skipped whole,
     earlier parts included, and reported in `failed`, so it cannot hold up the
@@ -105,10 +167,14 @@ async def extract(
         if sessions & failed.keys():
             continue  # an earlier part of this session failed
         calls += 1
+        project_file = batch[0].project_file
+        project = slug_of_path(project_file) if project_file else None
+        known = [f for f in kept() if owner(f.file, projects) in (None, project)]
+        text = memory if isinstance(memory, str) else memory[batch[0].episode_id]
         try:
             result = await chat.structured(
-                extract_messages(with_found(memory, kept()), batch),
-                Findings,
+                extract_messages(with_found(text, known), batch),
+                ProjectFindings if project_file else Findings,
                 retries=2,
                 max_tokens=MAX_OUTPUT_TOKENS,
             )
@@ -120,7 +186,10 @@ async def extract(
         except LLMError as exc:
             exc.usage += usage  # that of the calls before it
             raise
-        found += [(sessions, f) for f in result.value.findings]
+        found += [
+            (sessions, f.placed(project_file, projects, paths) if project_file else f)
+            for f in result.value.findings
+        ]
         usage += result.usage
     if failed and all(unit.episode_id in failed for batch in batches for unit in batch):
         raise LLMError(f"no usable reply for any session: {next(iter(failed.values()))}", usage)

@@ -119,9 +119,11 @@ class Remfold:
         kwargs.setdefault("recall", self.recall)
         return MemoryPlugin(namespace, episodes=self.episodes, files=self.files, **kwargs)
 
-    async def memory_prompt(self, namespace: str) -> str:
-        """Instructions, the memory.md index and short files in full, for a system prompt."""
-        return await build_memory_prompt(self.files, namespace, self.inline_chars)
+    async def memory_prompt(self, namespace: str, *, cwd: str | None = None) -> str:
+        """Instructions, the memory.md index and short files in full, for a system
+        prompt. With `cwd`, for an agent that works in that folder: the files of
+        its project are preferred, and those of others left out."""
+        return await build_memory_prompt(self.files, namespace, self.inline_chars, cwd)
 
     async def recall(
         self,

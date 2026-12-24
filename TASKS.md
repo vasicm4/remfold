@@ -482,6 +482,34 @@ Known and left for later:
     - A dream that was killed can only be rolled back once another dream has started.
     - With the database down, `remfold mcp` prints why at once but only exits when its client writes or closes its input.
 
+- [x] **T44 `remfold edit` and `remfold import`:** change memory by hand, and start from notes that exist · ← T21
+  - Done when a wrong line can be fixed without an agent, and an export imported elsewhere gives the same files
+  - Why: only agents and dreams could change memory. `export` had no way back.
+  - Notes:
+    - `src/remfold/edit.py`. The editor gets a private temporary copy, with no connection or lock held. Saving compares the text, not the version, with what was opened, since a file made again starts at version 1. What was written is kept, and its place printed, whenever it can't be saved.
+    - An emptied file is refused rather than removed: that is as likely an editor that failed. `--delete` removes.
+    - Whether a new path can be used is checked before the editor opens.
+    - `src/remfold/importer.py`. Like `forget` and `backfill`, it only reports without `--yes`, by doing the same and rolling back. One file that can't be read or stored doesn't stop the others.
+    - No merging of two texts: a line edited in an export would come back next to its old version.
+  - Known limits: files that are not `.md` are skipped (one at a time works, with `--to`), and secrets are reported, not masked.
+
+- [x] **T45 Project-aware memory files:** what holds in one project stays out of the others · ← T40
+  - Done when a rule told in one repository is in that project's file, and a session in another one is not given it
+  - Why: T40 did this for recall only. The dream model never learned which project a session ran in, so "use pnpm here" became a preference for everything. The session prompt was the same everywhere, and filled up in path order.
+  - Notes:
+    - The path is the scope: `projects/<repository>.md` and `projects/<repository>/`. No migration, and it survives `export` and `import`. The projects are worked out from the `cwd` of the sessions (`known_projects`).
+    - Extraction: the model picks a file as before, and says in a new field whether a finding holds "here" or "everywhere". Code moves what holds here from `preferences/` to the project's file.
+    - Two other ways did worse. Told to use the project's file, the model also put people and the user's own plans there. Consolidating all projects in one call, it rewrote one project's rule after another's. So now a call sees one project only, and what it makes is kept in the project's folder.
+    - A finding never replaces text of another scope (`findings_to_ops`): a project's exception does not change the preference.
+    - Without a session in a repository, all prompts are the same to the letter (tested), so the benchmark results stand.
+  - Measured with Mistral Small 4 on 32 made-up sessions of one message or two: 56 of 64 runs filed as they should be, against 13 of 32 before. On the 5 sessions written after the last change to the prompt, 10 of 10 against 2 of 5. Small, and made up by the author of the prompt.
+  - Known limits:
+    - Wrong now and then: a rule for "every repo of mine" kept to one project, or a tool that a second project uses too made a preference.
+    - More calls: one consolidation for each project that changed, though each reads less.
+    - The repository must still be there when the dream runs, on the same machine. Two with the same folder name share a file.
+    - Entries that are in `preferences/` already are not moved.
+    - Not measured with the default local model, gemma4.
+
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 
 ## Gaps found in the original plan

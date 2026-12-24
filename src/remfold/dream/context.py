@@ -4,7 +4,8 @@ Sessions are cut into units that fit the input budget, at step boundaries,
 so a long session is dreamed in parts rather than truncated.
 """
 
-from collections.abc import Sequence
+import re
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC
 from importlib.resources import files as package_files
@@ -12,10 +13,13 @@ from uuid import UUID
 
 from remfold.core.episodes import Role, Transcript
 from remfold.core.files import MemoryFile
+from remfold.projects import file_name, owner
 
 # Per-step caps: tool output is mostly noise for memory, so it gets less room.
 STEP_CHARS = 2_000
 TOOL_RESULT_CHARS = 600
+
+_WORDS = re.compile(r"[^\W_]+")
 
 
 def load_prompt(name: str) -> str:
@@ -69,6 +73,33 @@ def render_memory(files: Sequence[MemoryFile], budget: int, *, dates: bool = Fal
     return out.strip()
 
 
+def render_memory_for(
+    session: Transcript,
+    files: Sequence[MemoryFile],
+    budget: int,
+    project: str | None,
+    projects: Collection[str],
+) -> str:
+    """`render_memory` for a `session` that ran in `project`. Of the files of
+    other `projects` it only has the paths, unless somebody named the project:
+    what they say must not be taken for known in this one, nor corrected by it."""
+    if not projects:
+        return render_memory(files, budget)
+    spoken = (s.content.lower() for s in session.steps if s.role in (Role.USER, Role.ASSISTANT))
+    said = f" {' '.join(_WORDS.findall(' '.join(spoken)))} "
+
+    def is_hidden(path: str) -> bool:
+        other = owner(path, projects)
+        return other not in (None, project) and f" {other.replace('-', ' ')} " not in said
+
+    hidden = [f.path for f in files if is_hidden(f.path)]
+    out = render_memory([f for f in files if f.path not in hidden], budget)
+    if hidden:
+        listed = "\n".join(f"- {path}" for path in hidden)
+        out += f"\n\nFiles of other projects (their text is not shown here):\n{listed}"
+    return out
+
+
 def render_step(role: Role, content: str) -> str:
     limit = TOOL_RESULT_CHARS if role is Role.TOOL_RESULT else STEP_CHARS
     return f"{role.value}: {_cap(content, limit)}"
@@ -80,11 +111,15 @@ class SessionUnit:
 
     episode_id: UUID
     text: str
+    project_file: str | None = None  # the memory file of the project it ran in
 
 
-def session_units(transcript: Transcript, budget: int) -> list[SessionUnit]:
+def session_units(
+    transcript: Transcript, budget: int, project_file: str | None = None
+) -> list[SessionUnit]:
     """Render a session as one unit, or several when it exceeds `budget` characters.
-    None at all if nothing was said in it: that is not worth a model call."""
+    None at all if nothing was said in it: that is not worth a model call.
+    `project_file` is the memory file of the project the session ran in."""
     ep = transcript.episode
     started = ep.started_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
     lines = [render_step(s.role, s.content) for s in transcript.steps if s.role is not Role.SYSTEM]
@@ -102,7 +137,9 @@ def session_units(transcript: Transcript, budget: int) -> list[SessionUnit]:
     for i, part in enumerate(parts, 1):
         label = f" (part {i} of {len(parts)})" if len(parts) > 1 else ""
         header = f"### Session {ep.id}{label}, {started}"
-        units.append(SessionUnit(ep.id, header + "\n" + "\n".join(part)))
+        if project_file:
+            header += f", in the project {file_name(project_file)}"
+        units.append(SessionUnit(ep.id, header + "\n" + "\n".join(part), project_file))
     return units
 
 
