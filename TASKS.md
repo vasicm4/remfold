@@ -543,7 +543,19 @@ Known and left for later:
     - Not run in Codex, whose docs describe the same field. `codex exec` uses up the notice.
     - Not in the SDK adapters or the MCP server, which have no way to reach the user.
     - A dream that rewords a line has replaced it, also if it says the same.
-  - Found on the way, not fixed: with one person in memory, Mistral took "my editor is Helix" for a fact about them (4 of 4 dreams), and wrote it in people/ana.md.
+
+- [x] **T48 The user is not somebody else:** what users say about themselves is not saved about another person · ← T47
+  - Done when "my editor is Helix" becomes a fact about the user while Ana is in memory, and the benchmark's prompts stay as they are
+  - Why: the check of T47 showed that Mistral Small 4 wrote it as "Ana uses Helix" in `people/ana.md`, every time. The prompt never said who "I" is: it was tuned on LoCoMo, where each line starts with the name of who speaks. Other things users said of themselves, such as a move, were not saved at all.
+  - Notes:
+    - `extract_user_v1` is added to the prompt for a session with a user (`is_with_user`): an agent takes part, or the lines don't start with the names of two or more people.
+    - None of the 272 LoCoMo sessions is one, and their prompts are the same to the letter (tested). LongMemEval was not run with dreaming. So the benchmark results stand.
+    - The shortest of six wordings did best. Longer ones, that also said where facts of the user go, had tasks ("rename this variable") saved as facts of the user, or had words of their own examples show up in memory.
+    - gemma4 did not have the problem. With the new text it once wrote to `people/the user.md`, which is taken for `people/user.md`.
+  - Measured with Mistral, on made-up sessions with other people in memory: 16 of 18 things users said of themselves are filed right, against 5 of 18 before; facts of others 12 of 12, as before; tasks leave no trace in 10 of 10, against 9 of 10. On 8 sessions written after the wording was chosen, 32 of 32. The 32 sessions of T45: 28, as before.
+  - Known limits:
+    - "Kim is in Berlin and I'm in Vienna": of two such facts in one message, the user's is often left out, as before.
+    - What was saved about the wrong person already stays there; `remfold edit` can fix it.
 
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 

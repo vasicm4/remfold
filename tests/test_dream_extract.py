@@ -8,7 +8,13 @@ from remfold.core.episodes import EpisodeStore
 from remfold.core.fakes import FakeChat
 from remfold.core.files import FileStore
 from remfold.core.llm import LLMError
-from remfold.dream.context import batch_units, render_memory, session_units
+from remfold.dream.context import (
+    batch_units,
+    is_with_user,
+    load_prompt,
+    render_memory,
+    session_units,
+)
 from remfold.dream.extract import extract
 from tests.dream_sessions import METRIC_CHANGE, METRIC_SEED, log_session
 
@@ -78,6 +84,61 @@ async def test_long_sessions_are_split_and_batched(pool: AsyncConnectionPool) ->
     batches = batch_units(units, budget=3_000)
     assert [len(b) for b in batches] == [1, 1, 1, 2]
     assert all(sum(len(u.text) for u in b) <= 3_000 for b in batches)
+
+
+@pytest.mark.parametrize(
+    ("steps", "with_user"),
+    [
+        ([("user", "My editor is Helix"), ("assistant", "Noted")], True),
+        ([("user", "My editor is Helix")], True),
+        ([("user", "Note: use tabs")], True),  # no name of a speaker, or of only one
+        ([("user", "Note: use tabs"), ("user", "Also: be brief"), ("user", "thanks")], True),
+        # Pasted, but there is an agent, whose user pasted it.
+        ([("user", "Ana: hi"), ("user", "Bo: hey"), ("assistant", "What about it?")], True),
+        ([("user", "Ana: hi"), ("user", "Bo: hey"), ("tool_call", "{}")], True),
+        # As the benchmark logs its conversations.
+        ([("user", "Ana: hi"), ("user", "Bo: hey"), ("user", "Ana: my editor is Vim")], False),
+        ([("system", "Be brief"), ("user", "Zoë O'Neil: hi"), ("user", "Jean-Luc: hey")], False),
+    ],
+)
+async def test_whose_words_the_user_steps_are(
+    pool: AsyncConnectionPool, steps: list, with_user: bool
+) -> None:
+    """One person's, the user's; or those of people whose conversation was logged."""
+    episodes = EpisodeStore(pool)
+    await log_session(episodes, "u1", steps)
+    [episode] = await episodes.undreamed("u1")
+    transcript = await episodes.fetch_transcript("u1", episode.id)
+    assert is_with_user(transcript) is with_user
+    units = session_units(transcript, 30_000)
+    chat = FakeChat(['{"findings": []}'])
+    await extract(chat, "(memory is empty)", [units])
+    told = load_prompt("extract_user_v1").strip()
+    system = chat.calls[0][0]["content"]
+    assert system.endswith(told) or system.endswith(told + "\n") if with_user else (
+        system == load_prompt("extract_v3")
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("file", "where"),
+    [
+        ("people/the user.md", "people/user.md"),
+        ("/people/The-User", "people/user.md"),
+        ("people/the_user.md", "people/user.md"),
+        ("people/user.md", "people/user.md"),
+        ("people/theo.md", "people/theo.md"),
+        ("people/the users.md", "people/the users.md"),
+    ],
+)
+async def test_the_user_has_one_file(pool: AsyncConnectionPool, file: str, where: str) -> None:
+    episodes = EpisodeStore(pool)
+    await log_session(episodes, "u1", [("user", "I live in Graz")])
+    [episode] = await episodes.undreamed("u1")
+    units = session_units(await episodes.fetch_transcript("u1", episode.id), 30_000)
+    found = {"kind": "fact", "statement": "The user lives in Graz.", "file": file, "evidence": "e"}
+    result = await extract(FakeChat([json.dumps({"findings": [found]})]), "", [units])
+    assert [f.file for f in result.findings] == [where]
 
 
 def test_memory_past_the_budget_is_listed_not_shown() -> None:

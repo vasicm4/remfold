@@ -118,7 +118,8 @@ async def test_the_dream_is_told_the_project_of_each_session(
     for seen in (shop, other):
         assert "blog uses pnpm" not in seen and "not shown here):\n- projects/blog.md" in seen
     assert "in the project" not in other and "Use pnpm" not in other
-    assert other_system == load_prompt("extract_v3")
+    assert other_system == load_prompt("extract_v3").rstrip("\n") + load_prompt("extract_user_v1")
+    assert shop_system.startswith(other_system.rstrip("\n"))
     assert "about one project, my-shop" in tidy and "projects/my-shop/testing.md" in tidy
     assert "blog" not in tidied
     assert report.run.prompt_version == f"{PROMPT_VERSION}+projects_v2"
@@ -285,7 +286,7 @@ async def test_without_projects_the_prompts_are_those_of_the_benchmark(
     pool: AsyncConnectionPool,
 ) -> None:
     await write(pool, projects__falcon="- Falcon is a project")
-    await log(pool, None, "hello")
+    await log(pool, None, "Caroline: hello", "Melanie: Hey Caroline! How are you?")
     fact = found("Falcon ships in May", "projects/falcon.md")
     chat = FakeChat([json.dumps({"findings": [fact, fact | {"statement": "It is late"}]}),
                      '{"ops": []}'])  # fmt: skip
