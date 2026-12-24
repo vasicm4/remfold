@@ -24,9 +24,9 @@ from remfold.core.files import FileStore
 from remfold.projects import file_name, known_projects, main_file, owner, project_slug
 
 if TYPE_CHECKING:
-    from remfold.recall import RecalledStep
+    from remfold.recall import Recalled
 
-    RecallFn = Callable[..., Awaitable[list[RecalledStep]]]
+    RecallFn = Callable[..., Awaitable[list[Recalled]]]
 
 log = logging.getLogger("remfold.plugins")
 
@@ -80,20 +80,21 @@ def render_memory_prompt(
     return out
 
 
-async def build_memory_prompt(
-    files: FileStore,
-    namespace: str,
-    inline_chars: int = DEFAULT_INLINE_CHARS,
-    cwd: object = None,
-) -> str:
-    """The memory prompt for `namespace`: the index, plus the full text of files
-    that fit in `inline_chars` characters (in path order; 0 inlines nothing).
+@dataclass(frozen=True)
+class PromptFiles:
+    """The memory files of a session, by what its prompt does with them."""
 
-    With `cwd`, the folder of the session, the user's preferences come first and
-    then the files of the project it is in. Those of other projects are only in
-    the index, and the prompt says that they don't apply.
-    """
-    index = await files.index(namespace)
+    own: str | None  # the project the session is in
+    inlined: list[tuple[str, str]]  # path and text of those it has in full
+    listed: list[str]  # all that apply to the session, those included
+    others: list[str]  # those of other projects
+
+
+async def prompt_files(
+    files: FileStore, namespace: str, inline_chars: int, cwd: object = None
+) -> PromptFiles:
+    """See `build_memory_prompt`. Recall uses it too, to leave out what a
+    session was given at its start."""
     listed = await files.list_files(namespace)
     own, others = None, []
     if isinstance(cwd, str) and cwd:
@@ -116,10 +117,30 @@ async def build_memory_prompt(
             if len(file.content) <= budget:
                 inlined.append((file.path, file.content))
                 budget -= len(file.content)
-    shown = {path for path, _ in inlined}
-    unread = [f.path for f in listed if own and owner(f.path, {own}) and f.path not in shown]
-    file = main_file(own, [f.path for f in listed]) if own else None
-    return render_memory_prompt(index, inlined, project_notes(file, unread, others))
+    return PromptFiles(own, inlined, [f.path for f in listed], others)
+
+
+async def build_memory_prompt(
+    files: FileStore,
+    namespace: str,
+    inline_chars: int = DEFAULT_INLINE_CHARS,
+    cwd: object = None,
+) -> str:
+    """The memory prompt for `namespace`: the index, plus the full text of files
+    that fit in `inline_chars` characters (in path order; 0 inlines nothing).
+
+    With `cwd`, the folder of the session, the user's preferences come first and
+    then the files of the project it is in. Those of other projects are only in
+    the index, and the prompt says that they don't apply.
+    """
+    index = await files.index(namespace)
+    chosen = await prompt_files(files, namespace, inline_chars, cwd)
+    own = chosen.own
+    shown = {path for path, _ in chosen.inlined}
+    unread = [p for p in chosen.listed if own and owner(p, {own}) and p not in shown]
+    file = main_file(own, chosen.listed) if own else None
+    notes = project_notes(file, unread, chosen.others)
+    return render_memory_prompt(index, chosen.inlined, notes)
 
 
 def project_notes(file: str | None, unread: Sequence[str], others: Sequence[str]) -> str:
@@ -207,6 +228,7 @@ class MemoryPlugin:
         self._recall = recall
         self._own: set[UUID] = set()  # this session's episodes
         self._shown: set[tuple[UUID, int]] = set()  # what it has been reminded of
+        self._told = ""  # the memory it was given, at its start and by recall
         self._episode_id: UUID | None = None
         self._metadata: dict[str, Any] = {}
         self._lock = asyncio.Lock()
@@ -231,7 +253,9 @@ class MemoryPlugin:
                 raise RuntimeError("a session is already running; end it first")
             episode = await self.episodes.open_episode(self.namespace, metadata)
             self._episode_id, self._metadata = episode.id, dict(metadata or {})
-        return SessionStart(episode.id, await self.memory_prompt())
+        prompt = await self.memory_prompt()
+        self._told = prompt
+        return SessionStart(episode.id, prompt)
 
     async def _ensure_episode(self) -> UUID:
         async with self._lock:
@@ -256,27 +280,34 @@ class MemoryPlugin:
     # ------------------------------------------------------------ before a prompt
 
     async def recall(self, prompt: str) -> str:
-        """What earlier sessions said about `prompt`, as context to give the agent
-        with it; empty if nothing is close enough, or was given before in this
-        session. Add it as a system message or next to the prompt, but log the
+        """What memory files and earlier sessions say about `prompt`, as context to
+        give the agent with it; empty if nothing is close enough, or was given
+        before in this session. Add it as a system message or next to the prompt, but log the
         prompt alone: what is logged with it would be recalled again."""
         if self._recall is None:
             return ""
-        from remfold.recall import render
+        from remfold.recall import RecalledStep, render
 
         if self._episode_id is not None:
             self._own.add(self._episode_id)
         try:
-            steps = await self._recall(
-                self.namespace, prompt, episodes=self._own, shown=self._shown
+            found = await self._recall(
+                self.namespace,
+                prompt,
+                episodes=self._own,
+                shown=self._shown,
+                told=self._told,
+                cwd=self._metadata.get("cwd"),
             )
         except Exception:
             if self.strict:
                 raise
             log.warning("could not recall anything for a prompt", exc_info=True)
             return ""
-        self._shown |= {(step.episode_id, step.seq) for step in steps}
-        return render(steps) if steps else ""
+        self._shown |= {(f.episode_id, f.seq) for f in found if isinstance(f, RecalledStep)}
+        text = render(found) if found else ""
+        self._told += text
+        return text
 
     # ------------------------------------------------------------ step logger
 
@@ -319,7 +350,7 @@ class MemoryPlugin:
         """Close the episode. Returns it, or None if no session was running."""
         async with self._lock:
             episode_id, self._episode_id = self._episode_id, None
-            self._own, self._shown = set(), set()
+            self._own, self._shown, self._told = set(), set(), ""
         if episode_id is None:
             return None
         try:

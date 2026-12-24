@@ -4,8 +4,8 @@ cannot do on its own.
 - `remfold hook session-start` (SessionStart): adds the memory prompt (usage
   instructions plus memory.md) to the session's context, and tells the user what
   dreams did since the last one. See `remfold.dream.notice`.
-- `remfold hook user-prompt` (UserPromptSubmit): adds what earlier sessions said
-  about the prompt, if anything is close enough to it. See `remfold.recall`.
+- `remfold hook user-prompt` (UserPromptSubmit): adds what memory files and
+  earlier sessions say about the prompt, if anything is close enough to it. See `remfold.recall`.
 - `remfold hook session-end` (SessionEnd): logs the session's transcript as an
   episode, so it can be searched and dreamed over.
 
@@ -238,13 +238,13 @@ async def user_prompt(
     """The output of the hook before a prompt, or None if there is nothing to
     add. With a `source`, the prompt is logged too."""
     from remfold.config import get_settings
-    from remfold.recall import connect, query_of, recall
+    from remfold.recall import connect, is_on, query_of, recall
 
     s = get_settings()
     prompt = payload.get("prompt")
     if payload.get("agent_id") or not isinstance(prompt, str):  # a subagent's
         return None
-    if not source and (query_of(prompt) is None or s.recall_steps < 1):
+    if not source and (query_of(prompt) is None or not is_on(s)):
         return None
     async with asyncio.timeout(RECALL_TIMEOUT), await connect(s) as conn:
         if source and is_typed(prompt):

@@ -208,8 +208,8 @@ An MCP server only answers tool calls. The hooks do the rest:
 - `remfold hook session-start` adds the usage instructions, the `memory.md`
   index and short files to the session's context: your preferences, and those
   of [the project](#memory-of-one-project) you are in.
-- `remfold hook user-prompt` adds what earlier sessions said about the prompt
-  you just wrote. See [Automatic recall](#automatic-recall).
+- `remfold hook user-prompt` adds what memory files and earlier sessions say about
+  the prompt you just wrote. See [Automatic recall](#automatic-recall).
 - `remfold hook session-end` logs the transcript as an episode. A resumed
   session only logs its new lines.
 
@@ -232,26 +232,33 @@ and exit 0.
 
 ### Automatic recall
 
-Before the agent answers a prompt, Remfold searches earlier sessions for it and adds up to five
-messages, with their dates, if they are close enough. Most prompts get nothing. If you set Remfold
+Before the agent answers a prompt, Remfold searches memory for it and adds up to five lines of
+memory files and up to five messages of earlier sessions, with their dates, if they are close enough.
+Many prompts get nothing. If you set Remfold
 up before this existed, run `remfold setup claude-code` again to get the hook.
 
-- Only what you and the agent wrote is recalled, not tool output, and nothing twice in a session
-  (until it is compacted). Very short prompts are not searched for.
+- A session starts with the short memory files, as many as fit in 2,000 characters. Lines are
+  recalled from the others, so that the agent does not have to think of looking there.
+- Of earlier sessions, only what you and the agent wrote is recalled, not tool output. Nothing is
+  added twice in a session (until it is compacted). Very short prompts are not searched for.
 - It delays each prompt by about half a second to a second. With the database or the embedding
   model down, the prompt goes through without it.
 - The prompt is sent to your embedding model, with secrets masked. That is local with the defaults.
 - The project you are in comes first. Messages from other projects are only added if this one has
   nothing, and say which project they are from. A project is a git repository with its worktrees,
   or without git, a folder and those below it. `REMFOLD_RECALL_OTHER_PROJECTS=false` leaves the
-  others out altogether.
+  others out altogether. Lines of [other projects' files](#memory-of-one-project) are never added.
 - What counts as close enough depends on the embedding model. It is built in for
   `nomic-embed-text` (0.65) and `mistral-embed` (0.74); with any other model nothing is recalled
   until you run `remfold calibrate --save` or set `REMFOLD_RECALL_MIN_SIMILARITY` (a cosine
   similarity). Raise it if what is added is off the point, lower it if too little is.
+- Lines have a cutoff of their own, `REMFOLD_RECALL_LINES_MIN_SIMILARITY`: 0.62 for
+  `nomic-embed-text`, 0.74 for `mistral-embed`, and for any other model that of messages.
 - `REMFOLD_RECALL_STEPS` is the most messages to add (default 5, at most 12); 0 turns recall off.
+  `REMFOLD_RECALL_LINES` is the same for lines. To get only lines, set the first to 0 and this one
+  to 5.
 
-`remfold calibrate` measures the cutoff on your own memory:
+`remfold calibrate` measures the cutoff for messages on your own memory:
 
 ```bash
 remfold calibrate                       # shows what the current and the measured cutoff let through

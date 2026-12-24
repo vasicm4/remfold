@@ -23,7 +23,7 @@ import psycopg
 from remfold.config import Settings, env_files, get_settings, readable, user_env_file
 from remfold.core.db import database_name
 from remfold.dream.review import ns_option
-from remfold.recall import cutoff
+from remfold.recall import cutoff, is_on, line_cutoff
 from remfold.setup_claude import (
     HOOKS,
     Hooks,
@@ -399,7 +399,7 @@ def _check_hooks(
     missing = [event for name, event in names.items() if name not in {c.event for c in calls}]
     without = {
         "SessionStart": "sessions are not given their memory",
-        "UserPromptSubmit": "prompts are not given what earlier sessions said about them",
+        "UserPromptSubmit": "prompts are not given what memory says about them",
         "Stop": "what the agent says is not logged",
         "SessionEnd": "sessions are not logged"
         if client == "Claude Code"
@@ -410,12 +410,20 @@ def _check_hooks(
     else:
         for event in missing:
             yield Check("warn", label, f"no {event} hook, so {without[event]}", fix)
-    recalls = "UserPromptSubmit" not in missing and s.recall_steps > 0
-    if recalls and cutoff(s) is None:
+    unknown = [
+        what
+        for what, wanted, least in (
+            ("lines of memory files", s.most_lines, line_cutoff(s)),
+            ("messages", s.recall_steps, cutoff(s)),
+        )
+        if wanted and least is None
+    ]
+    if "UserPromptSubmit" not in missing and is_on(s) and unknown:
         yield Check(
             "warn",
             f"{client} recall",
-            f"nothing is recalled, since no cutoff is known for {s.embedding_model}",
+            f"no {' or '.join(unknown)} are recalled, as no cutoff is known for "
+            f"{s.embedding_model}",
             "Run `remfold calibrate --save`, or set REMFOLD_RECALL_STEPS=0.",
         )
     if calls and any(data.get("disableAllHooks") is True for data in settings):
