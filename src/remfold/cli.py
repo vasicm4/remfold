@@ -505,6 +505,7 @@ def _cmd_dream(args: argparse.Namespace) -> int:
     async def go() -> int:
         import psycopg
 
+        from remfold.dream.notice import mark_told
         from remfold.dream.review import changes_text, next_steps
         from remfold.inspect import report_summary
 
@@ -530,6 +531,8 @@ def _cmd_dream(args: argparse.Namespace) -> int:
                 print(report_summary(report))
                 if report.run and report.run.status == "proposed":
                     print(f"\n{changes_text(report.changes)}\n\n{next_steps(report.run)}")
+                elif report.run and sys.stdout.isatty():
+                    await mark_told(memory.pool, ns, report.run.id)
                 failed |= bool(report.run and report.run.status == "failed")
             await memory.flush(max_wait=120)  # embed the new memory lines before exiting
             return 1 if failed else 0
@@ -544,6 +547,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
         return _fail("review", "--redream goes with --discard")
 
     async def go() -> int:
+        from remfold.dream.notice import mark_told
         from remfold.dream.review import ns_option, review_text
 
         ns = _namespace(args)
@@ -554,6 +558,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
                 run = await memory.approve_dream(ns, dream)
                 print(f"Approved dream {run.id}: {len(run.ops_applied)} operation(s) applied.")
                 print(f"To undo it: remfold rollback {ns_option(ns)} --dream {run.id}")
+                await mark_told(memory.pool, ns, run.id)
                 await memory.flush(max_wait=120)
             elif args.discard:
                 run = await memory.discard_dream(ns, dream, redream=args.redream)

@@ -456,7 +456,7 @@ Known and left for later:
   - Known limits:
     - A failed dream is not tried again before the interval has passed.
     - No automatic dreams for a project whose `.env` names another database.
-    - Nothing tells the user in the session that a dream ran or failed; `remfold doctor` does.
+    - Nothing tells the user in the session that a dream ran or failed; `remfold doctor` does. (Done in T47.)
 - [x] **T43 Fix the bugs from the Dec 23 hunt:** all of `src/`, T38–T42 most of all · ← T42
   - Done when every bug found has a test that failed before its fix (`tests/test_bug_hunt.py`)
   - Lost or wrong memory:
@@ -522,6 +522,22 @@ Known and left for later:
     - gemma4 took "no feat: prefix please, the maintainers write plain commit titles" for a change everywhere (the 2 misses).
     - gemma4 sometimes writes the exception itself wrong: "use American English" for docs that are in British English.
     - Only a finding that names the text it replaces is checked. One that is only added next to a preference is not.
+
+- [x] **T47 Dream notice at session start:** the user hears what dreams changed, and how to undo it · ← T42, T46
+  - Done when the first session after a dream names the changed files in the real Claude Code, the next one does not, and the undo command it prints works
+  - Why: dreams run in the background and change what every later session is told. When 0.1.9 replaced a preference (T46), nothing in the session said so.
+  - Notes:
+    - `src/remfold/dream/notice.py`. The session-start hook returns it as `systemMessage`, which Claude Code and Codex show to the user and keep from the model. So it costs no context.
+    - It says "text replaced" for a file that lost a line, and names `preferences/` first, as these hold everywhere.
+    - Told once in a namespace, also with sessions that start at the same time. The time of the last dream told of is in `remfold_meta`, so there is no migration. A dream in review is told of at every start, since no other runs until it is settled.
+    - It quotes neither memory nor the error of a failed dream: the harness may keep it in a transcript, where `forget` does not look.
+    - Left for the next session: starts nobody sees (`claude -p`, which sets `CLAUDE_CODE_SESSION_ATTENDED=0`), and those after a compaction. A dream run by hand at a terminal is not told of again.
+  - Checked with Claude Code 2.1.358 and a dream by Mistral Small 4.
+  - Known limits:
+    - `CLAUDE_CODE_SESSION_ATTENDED` is not in Claude Code's docs. Without it, a script would use up the notice.
+    - Not run in Codex, whose docs describe the same field. `codex exec` uses up the notice.
+    - Not in the SDK adapters or the MCP server, which have no way to reach the user.
+    - Sessions that a dream had to skip are not mentioned; `remfold inspect --dream` shows them.
 
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 
