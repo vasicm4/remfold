@@ -5,8 +5,14 @@ worktrees of it, so the folder a session ran in says too little.
 """
 
 import os
+import re
+from collections.abc import Collection, Iterable
 from functools import lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from psycopg import AsyncConnection
 
 
 def _repository(folder: Path, git: Path) -> Path | None:
@@ -68,3 +74,62 @@ def same_project(a: str, b: str) -> bool:
 def project_name(folder: str) -> str:
     top, _ = project_of(folder)
     return top.name or str(top)
+
+
+# ---------------------------------------------------------------- memory files
+
+# What memory holds for one project only is in projects/<name>.md, and in the
+# folder projects/<name>/. The path says it all, so the user, an agent and a
+# dream can move an entry from one project to all of them by moving its text,
+# and it survives an export.
+FOLDER = "projects"
+
+
+def _slug(name: str) -> str:
+    return re.sub(r"[\W_]+", "-", name.lower()).strip("-")[:100]
+
+
+def project_slug(folder: object) -> str | None:
+    """How memory files call the project of `folder`. None if it is not in a git
+    repository: a home or downloads folder is no project."""
+    if not isinstance(folder, str) or not folder:
+        return None
+    top, in_git = project_of(folder)
+    return (_slug(top.name.removesuffix(".git")) or None) if in_git else None
+
+
+def slug_of_path(path: str) -> str | None:
+    """The name of the project that a memory file would belong to. There may be
+    no such repository: projects/falcon.md can be about anything called that."""
+    folder, _, rest = path.partition("/")
+    if folder.lower() != FOLDER or not rest:
+        return None
+    return _slug(rest.split("/", 1)[0].removesuffix(".md")) or None
+
+
+def file_name(path: str) -> str:
+    return path.rsplit("/", 1)[-1].removesuffix(".md")
+
+
+def owner(path: str, projects: Collection[str]) -> str | None:
+    """Which of `projects` the memory file at `path` belongs to, if any."""
+    slug = slug_of_path(path)
+    return slug if slug in projects else None
+
+
+def main_file(slug: str, paths: Iterable[str]) -> str:
+    """The project's file: the one in `paths`, however it is spelled, or a new one."""
+    for path in paths:
+        if path.count("/") == 1 and slug_of_path(path) == slug:
+            return path
+    return f"{FOLDER}/{slug}.md"
+
+
+async def known_projects(conn: "AsyncConnection", namespace: str) -> frozenset[str]:
+    """The projects that this memory's sessions ran in."""
+    rows = await conn.execute(
+        "SELECT DISTINCT metadata->>'cwd' FROM episodes "
+        "WHERE namespace = %s AND metadata->>'cwd' <> ''",
+        (namespace,),
+    )
+    return frozenset(slug for (cwd,) in await rows.fetchall() if (slug := project_slug(cwd)))

@@ -16,6 +16,9 @@ nothing, and it cannot invent text the extract pass did not produce.
 When the superseded text cannot be found, the finding is still added, and
 the consolidate pass resolves the contradiction this may leave. What a file
 refuses, being full or a folder, goes to `FALLBACK_PATH`.
+
+A finding never replaces text of a project that its own file is not of, nor a
+project's finding a text that holds everywhere: it is added next to it.
 """
 
 import re
@@ -26,6 +29,7 @@ from remfold.core.files import InvalidPath, MemoryFile, normalize_path
 from remfold.core.index import is_reserved
 from remfold.dream.extract import Finding
 from remfold.dream.ops import AddOp, Operation, UpdateOp
+from remfold.projects import owner as project_owner
 
 WRITE_RULES_VERSION = "write_rules_v5"
 MAX_REASON_CHARS = 500
@@ -92,8 +96,11 @@ def _find_owner(files: dict[str, str], preferred: str, text: str) -> str | None:
     return None
 
 
-def findings_to_ops(findings: Sequence[Finding], memory: Sequence[MemoryFile]) -> list[Operation]:
-    """Operations for `findings`, in order: updates first, then one add per file."""
+def findings_to_ops(
+    findings: Sequence[Finding], memory: Sequence[MemoryFile], projects: Collection[str] = ()
+) -> list[Operation]:
+    """Operations for `findings`, in order: updates first, then one add per file.
+    `projects` are those the user works in (see `remfold.projects`)."""
     files = {f.path: f.content for f in memory}
     updates: list[Operation] = []
     adds: dict[str, list[Finding]] = {}
@@ -109,7 +116,9 @@ def findings_to_ops(findings: Sequence[Finding], memory: Sequence[MemoryFile]) -
         old = (finding.replaces or "").strip()
         # Only a single entry may be replaced here: restructuring several
         # entries at once is the consolidate pass's job, where it is checked.
-        owner = _find_owner(files, path, old) if old and "\n" not in old else None
+        project = project_owner(path, projects)
+        may_change = {p: c for p, c in files.items() if project_owner(p, projects) == project}
+        owner = _find_owner(may_change, path, old) if old and "\n" not in old else None
         if owner is not None:
             # The new entry keeps the old one's list marker, if `old` included it.
             marker = m.group(0) if (m := _MARKER.match(old)) else ""

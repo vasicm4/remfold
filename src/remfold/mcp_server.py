@@ -13,6 +13,7 @@ system prompt or log the session by itself. For Claude Code, the hooks in
 Run it with `remfold mcp` (stdio) or `remfold mcp --transport http`.
 """
 
+import os
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Annotated, Any, Literal
@@ -42,7 +43,8 @@ is already in your context, and follow the preferences and rules saved there.
 preferences, past decisions or earlier work.
 - When the user states a lasting preference, rule, correction or fact (for example \
 "never write scripts in /tmp"), save it at once with add_memory, in a file grouped by \
-topic such as preferences/coding.md. Fix wrong or stale memory with update_memory or \
+topic such as preferences/coding.md. What holds only in the project you work in goes in \
+projects/<name of its folder>.md. Fix wrong or stale memory with update_memory or \
 delete_memory."""
 
 ConnectFn = Callable[[], AbstractAsyncContextManager[Remfold]]
@@ -59,9 +61,10 @@ class _State:
     memory: Remfold | None = None
 
 
-def build_server(namespace: str, connect: ConnectFn) -> MCPServer:
+def build_server(namespace: str, connect: ConnectFn, *, cwd: str | None = None) -> MCPServer:
     """An MCP server for `namespace`. `connect` opens the Remfold runtime for the
-    server's lifetime (the lifespan), so tests can pass one with fakes."""
+    server's lifetime (the lifespan), so tests can pass one with fakes. `cwd` is
+    the folder the client works in, if that is known."""
     if not namespace or not namespace.strip():
         raise ValueError("namespace must be a non-empty string")
     state = _State()
@@ -183,7 +186,7 @@ def build_server(namespace: str, connect: ConnectFn) -> MCPServer:
     async def memory_prompt() -> str:
         if state.memory is None:
             raise ToolError("memory is not connected yet")
-        return await state.memory.memory_prompt(namespace)
+        return await state.memory.memory_prompt(namespace, cwd=cwd)
 
     return server
 
@@ -207,7 +210,9 @@ def serve(
     host: str = "127.0.0.1",
     port: int = 8765,
 ) -> None:
-    server = build_server(namespace, default_connect)
+    # Over stdio, the client starts the server in the folder it works in.
+    cwd = os.getcwd() if transport == "stdio" else None
+    server = build_server(namespace, default_connect, cwd=cwd)
     if transport == "stdio":
         server.run("stdio")
     else:

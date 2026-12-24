@@ -204,7 +204,7 @@ async def session_start(namespace: str, payload: dict[str, Any]) -> dict[str, An
     """The SessionStart hook's output: the memory prompt as additional context."""
     memory = await _connect()
     try:
-        prompt = await memory.memory_prompt(namespace)
+        prompt = await memory.memory_prompt(namespace, cwd=payload.get("cwd"))
         async with memory.pool.connection() as conn:
             await start_if_due(conn, memory.settings, namespace)
     finally:

@@ -21,6 +21,7 @@ from uuid import UUID
 
 from remfold.core.episodes import Episode, EpisodeClosed, EpisodeStore, Role, storable
 from remfold.core.files import FileStore
+from remfold.projects import file_name, known_projects, main_file, owner, project_slug
 
 if TYPE_CHECKING:
     from remfold.recall import RecalledStep
@@ -60,15 +61,19 @@ def defuse(text: str, *tags: str) -> str:
     return text
 
 
-def render_memory_prompt(index: str, files: Sequence[tuple[str, str]] = ()) -> str:
-    """The system-prompt section for a session: instructions, the index, then
-    the full text of `files` given as (path, content) pairs.
+def render_memory_prompt(
+    index: str, files: Sequence[tuple[str, str]] = (), projects: str = ""
+) -> str:
+    """The system-prompt section for a session: instructions, what to know about
+    `projects`, the index, then the full text of `files` given as (path,
+    content) pairs.
 
     Memory text cannot close a tag early: a literal closing tag in it is defused.
     """
     tags = ("memory_index", "memory_files")
     body = defuse(index.strip(), *tags)
-    out = f"{MEMORY_INSTRUCTIONS}\n\n<memory_index>\n{body}\n</memory_index>\n"
+    intro = f"{MEMORY_INSTRUCTIONS}\n\n{projects}" if projects else MEMORY_INSTRUCTIONS
+    out = f"{intro}\n\n<memory_index>\n{body}\n</memory_index>\n"
     if files:
         parts = [f"## {path}\n\n{defuse(content.strip(), *tags)}" for path, content in files]
         out += "\n<memory_files>\n" + "\n\n".join(parts) + "\n</memory_files>\n"
@@ -76,19 +81,71 @@ def render_memory_prompt(index: str, files: Sequence[tuple[str, str]] = ()) -> s
 
 
 async def build_memory_prompt(
-    files: FileStore, namespace: str, inline_chars: int = DEFAULT_INLINE_CHARS
+    files: FileStore,
+    namespace: str,
+    inline_chars: int = DEFAULT_INLINE_CHARS,
+    cwd: object = None,
 ) -> str:
     """The memory prompt for `namespace`: the index, plus the full text of files
-    that fit in `inline_chars` characters (in path order; 0 inlines nothing)."""
+    that fit in `inline_chars` characters (in path order; 0 inlines nothing).
+
+    With `cwd`, the folder of the session, the user's preferences come first and
+    then the files of the project it is in. Those of other projects are only in
+    the index, and the prompt says that they don't apply.
+    """
     index = await files.index(namespace)
+    listed = await files.list_files(namespace)
+    own, others = None, []
+    if isinstance(cwd, str) and cwd:
+        own = project_slug(cwd)
+        async with files.pool.connection() as conn:
+            known = await known_projects(conn, namespace) | ({own} if own else set())
+
+        def rank(path: str) -> int:
+            project = owner(path, known)
+            return 1 if project else 0 if path.startswith("preferences/") else 2
+
+        others = [f.path for f in listed if owner(f.path, known) not in (None, own)]
+        listed = sorted(
+            (f for f in listed if f.path not in others), key=lambda f: (rank(f.path), f.path)
+        )
     inlined: list[tuple[str, str]] = []
     budget = inline_chars
     if budget > 0:
-        for file in await files.list_files(namespace):
+        for file in listed:
             if len(file.content) <= budget:
                 inlined.append((file.path, file.content))
                 budget -= len(file.content)
-    return render_memory_prompt(index, inlined)
+    shown = {path for path, _ in inlined}
+    unread = [f.path for f in listed if own and owner(f.path, {own}) and f.path not in shown]
+    file = main_file(own, [f.path for f in listed]) if own else None
+    return render_memory_prompt(index, inlined, project_notes(file, unread, others))
+
+
+def project_notes(file: str | None, unread: Sequence[str], others: Sequence[str]) -> str:
+    """What the agent has to know about projects: the memory `file` of the one it
+    is in, which of its files are `unread`, and the files of `others`."""
+    notes = []
+    if file:
+        notes.append(
+            f"This session is in the project {file_name(file)}. Its memory file is {file}."
+        )
+        if unread:
+            notes.append(
+                f"- Before you work on it, read {', '.join(unread)} with fetch_memory: "
+                "it is not included below."
+            )
+        notes.append(
+            f"- Save what holds only in this project (its commands, tools, conventions, "
+            f"decisions) in {file}, and what the user wants everywhere in preferences/. Where "
+            "the two differ, the project's file wins here."
+        )
+    if others:
+        notes.append(
+            f"{'- ' if file else ''}These files are about other projects, and their rules do "
+            f"not apply here: {', '.join(others)}."
+        )
+    return "\n".join(notes)
 
 
 # What a harness itself sends as a prompt or stores as a user message.
@@ -163,10 +220,12 @@ class MemoryPlugin:
     # ------------------------------------------------------------ session start
 
     async def memory_prompt(self) -> str:
-        return await build_memory_prompt(self.files, self.namespace, self.inline_chars)
+        cwd = self._metadata.get("cwd")
+        return await build_memory_prompt(self.files, self.namespace, self.inline_chars, cwd)
 
     async def on_session_start(self, metadata: dict[str, Any] | None = None) -> SessionStart:
-        """Open an episode and return the memory prompt to put in the system prompt."""
+        """Open an episode and return the memory prompt to put in the system prompt.
+        A "cwd" in `metadata`, the folder the agent works in, tells its project."""
         async with self._lock:
             if self._episode_id is not None:
                 raise RuntimeError("a session is already running; end it first")
