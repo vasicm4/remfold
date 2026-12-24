@@ -456,7 +456,7 @@ Known and left for later:
   - Known limits:
     - A failed dream is not tried again before the interval has passed.
     - No automatic dreams for a project whose `.env` names another database.
-    - Nothing tells the user in the session that a dream ran or failed; `remfold doctor` does.
+    - Nothing tells the user in the session that a dream ran or failed; `remfold doctor` does. (Done in T47.)
 - [x] **T43 Fix the bugs from the Dec 23 hunt:** all of `src/`, T38–T42 most of all · ← T42
   - Done when every bug found has a test that failed before its fix (`tests/test_bug_hunt.py`)
   - Lost or wrong memory:
@@ -522,6 +522,40 @@ Known and left for later:
     - gemma4 took "no feat: prefix please, the maintainers write plain commit titles" for a change everywhere (the 2 misses).
     - gemma4 sometimes writes the exception itself wrong: "use American English" for docs that are in British English.
     - Only a finding that names the text it replaces is checked. One that is only added next to a preference is not.
+
+- [x] **T47 Dream notice at session start:** the user hears what dreams changed, and how to undo it · ← T42, T46
+  - Done when the first session after a dream names the changed files in the real Claude Code, the next one does not, and the undo command it prints works
+  - Why: dreams run in the background and change what every later session is told. When 0.1.9 replaced a preference (T46), nothing in the session said so.
+  - Notes:
+    - `src/remfold/dream/notice.py`. The session-start hook returns it as `systemMessage`, which Claude Code and Codex show to the user and keep from the model. So it costs no context.
+    - It says "text replaced" for a file that lost a line, or "text moved" if the dream put the line in another file, and names `preferences/` first, as these hold everywhere. Several dreams are listed one by one, those that took text away first, since each is undone on its own.
+    - Told once in a namespace, also with sessions that start at the same time. The end of the last dream told of is in `remfold_meta`, so there is no migration. A dream in review is told of at every start, since no other runs until it is settled.
+    - It quotes neither memory nor the error of a failed dream: the harness may keep it in a transcript, where `forget` does not look.
+    - Left for the next session: starts nobody sees (`claude -p`, which sets `CLAUDE_CODE_SESSION_ATTENDED=0`), and those after a compaction. `remfold dream` prints the same for its own dream, which at a terminal counts as told.
+  - Checked with Claude Code 2.1.358 and dreams by Mistral Small 4.
+  - A bug hunt before the merge found ten bugs, each reproduced first and now guarded in `tests/test_dream_notice.py`:
+    - Untold: the first dream after an install if the next session was more than a day later; one whose notice failed halfway; and one run by hand, which only printed how many operations it applied.
+    - Told wrongly: the undo command of the last dream when an earlier one had replaced the text; "text replaced" for text that was moved; a dream told of twice when another ended while two sessions started, or when one that changed nothing came before one run by hand.
+    - A locked mark held up the start of the session, and with it the memory prompt. A damaged one stopped all notices, and made `review --approve` report a failure after it had worked.
+    - A session that a dream could not read was not mentioned.
+  - Known limits:
+    - `CLAUDE_CODE_SESSION_ATTENDED` is not in Claude Code's docs. Without it, a script would use up the notice.
+    - Not run in Codex, whose docs describe the same field. `codex exec` uses up the notice.
+    - Not in the SDK adapters or the MCP server, which have no way to reach the user.
+    - A dream that rewords a line has replaced it, also if it says the same.
+
+- [x] **T48 The user is not somebody else:** what users say about themselves is not saved about another person · ← T47
+  - Done when "my editor is Helix" becomes a fact about the user while Ana is in memory, and the benchmark's prompts stay as they are
+  - Why: the check of T47 showed that Mistral Small 4 wrote it as "Ana uses Helix" in `people/ana.md`, every time. The prompt never said who "I" is: it was tuned on LoCoMo, where each line starts with the name of who speaks. Other things users said of themselves, such as a move, were not saved at all.
+  - Notes:
+    - `extract_user_v1` is added to the prompt for a session with a user (`is_with_user`): an agent takes part, or the lines don't start with the names of two or more people.
+    - None of the 272 LoCoMo sessions is one, and their prompts are the same to the letter (tested). LongMemEval was not run with dreaming. So the benchmark results stand.
+    - The shortest of six wordings did best. Longer ones, that also said where facts of the user go, had tasks ("rename this variable") saved as facts of the user, or had words of their own examples show up in memory.
+    - gemma4 did not have the problem. With the new text it once wrote to `people/the user.md`, which is taken for `people/user.md`.
+  - Measured with Mistral, on made-up sessions with other people in memory: 16 of 18 things users said of themselves are filed right, against 5 of 18 before; facts of others 12 of 12, as before; tasks leave no trace in 10 of 10, against 9 of 10. On 8 sessions written after the wording was chosen, 32 of 32. The 32 sessions of T45: 28, as before.
+  - Known limits:
+    - "Kim is in Berlin and I'm in Vienna": of two such facts in one message, the user's is often left out, as before.
+    - What was saved about the wrong person already stays there; `remfold edit` can fix it.
 
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 

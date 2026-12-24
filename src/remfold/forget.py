@@ -28,6 +28,7 @@ from remfold.core.episodes import EpisodeNotFound
 from remfold.core.files import FileBatch, FileStore, MemoryFile, normalize_text
 from remfold.core.index import summarize
 from remfold.core.redact import Rewriter, SecretRedactor
+from remfold.dream.notice import meta_key
 from remfold.dream.pipeline import dream_lock
 from remfold.dream.review import NoProposal, StaleProposal, apply_proposal, pending_run
 from remfold.dream.runs import DreamRun
@@ -419,6 +420,7 @@ async def _forget_everything(batch: FileBatch, report: ForgetReport) -> None:
     )
     await conn.execute("DELETE FROM memory_files WHERE namespace = %s", (ns,))  # and its chunks
     await conn.execute("DELETE FROM dream_runs WHERE namespace = %s", (ns,))
+    await conn.execute("DELETE FROM remfold_meta WHERE key = %s", (meta_key(ns),))
     await conn.execute("DELETE FROM steps WHERE episode_id = ANY(%s)", (sessions,))
     await conn.execute("DELETE FROM episodes WHERE id = ANY(%s)", (sessions,))
 

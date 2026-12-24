@@ -147,6 +147,10 @@ class Settings(BaseSettings):
     """Dreams, the worker's too, only propose their changes; `remfold review`
     shows them, to approve or discard. No other dream runs in the meantime."""
 
+    dream_notice: bool = True
+    """Have the start of a session tell the user, not the model, which memory
+    files dreams have changed since the last one, and how to undo it."""
+
     dream_max_input_chars: int = Field(default=30_000, ge=2_000)
     """Most characters of session transcript sent to the dream model in one
     call; more sessions are dreamed in several calls. Keep it well inside the

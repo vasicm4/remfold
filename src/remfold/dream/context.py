@@ -112,6 +112,20 @@ class SessionUnit:
     episode_id: UUID
     text: str
     project_file: str | None = None  # the memory file of the project it ran in
+    with_user: bool = False  # between a user and an agent, and not between people
+
+
+_SPEAKER = re.compile(r"\s*([^\W\d_][\w .'’-]{0,40}): ")
+
+
+def is_with_user(transcript: Transcript) -> bool:
+    """Whether the user steps are the words of one person, the user. They are
+    not in a conversation between people that was logged as such: no agent takes
+    part, and each step starts with the name of who speaks, of two or more."""
+    if any(s.role not in (Role.USER, Role.SYSTEM) for s in transcript.steps):
+        return True
+    names = [_SPEAKER.match(s.content) for s in transcript.steps if s.role is Role.USER]
+    return not all(names) or len({m.group(1) for m in names if m}) < 2
 
 
 def session_units(
@@ -139,7 +153,8 @@ def session_units(
         header = f"### Session {ep.id}{label}, {started}"
         if project_file:
             header += f", in the project {file_name(project_file)}"
-        units.append(SessionUnit(ep.id, header + "\n" + "\n".join(part), project_file))
+        text = header + "\n" + "\n".join(part)
+        units.append(SessionUnit(ep.id, text, project_file, is_with_user(transcript)))
     return units
 
 

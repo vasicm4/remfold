@@ -1,6 +1,7 @@
 """Dream pass 1, extract: from new sessions and the current memory, decide
 what is worth remembering and which file it belongs in."""
 
+import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, get_args
@@ -14,10 +15,14 @@ from remfold.dream.ops import Text
 from remfold.projects import owner, slug_of_path
 
 EXTRACT_PROMPT_VERSION = "extract_v3"
-# Added to it for sessions that ran in a project. The benchmark's did not.
+# Added to it for sessions with a user, and for those that ran in a project. The
+# benchmark's are conversations between people, and get neither.
+EXTRACT_USER_PROMPT = "extract_user_v1"
 EXTRACT_PROJECTS_PROMPT = "extract_projects_v1"
 SCOPE_PROMPT = "scope_v1"
 EVERYWHERE_FILE = "preferences/general.md"
+USER_FILE = "people/user.md"
+_THE_USER = re.compile(r"/?people/the[ _-]user(\.md)?", re.IGNORECASE)  # gemma4, now and then
 _RULES = ("preferences", "workflows")
 MAX_OUTPUT_TOKENS = 4_000  # a runaway reply fails fast instead of running to the timeout
 
@@ -139,6 +144,8 @@ class ExtractResult:
 def extract_messages(memory: str, batch: Sequence[SessionUnit]) -> list[dict[str, str]]:
     sessions = "\n\n".join(unit.text for unit in batch)
     prompt = load_prompt(EXTRACT_PROMPT_VERSION)
+    if batch[0].with_user:
+        prompt = prompt.rstrip("\n") + load_prompt(EXTRACT_USER_PROMPT)
     if batch[0].project_file:
         prompt = prompt.rstrip("\n") + load_prompt(EXTRACT_PROJECTS_PROMPT)
     return [
@@ -242,6 +249,8 @@ async def extract(
             raise
         usage += result.usage
         for finding in result.value.findings:
+            if _THE_USER.fullmatch(finding.file.strip()):
+                finding = finding.model_copy(update={"file": USER_FILE})
             if isinstance(finding, ProjectFinding) and project_file:
                 if finding.changes_a_rule():
                     try:

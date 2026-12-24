@@ -298,7 +298,8 @@ read.
 | after a reply | `remfold hook turn-end --source=NAME` | `session_id`, `last_assistant_message` or `prompt_response` | |
 | a session ends | `remfold hook session-end --source=NAME` | `session_id` | |
 
-They print `{"hookSpecificOutput": {"hookEventName": ..., "additionalContext": ...}}`. If yours wants
+They print `{"hookSpecificOutput": {"hookEventName": ..., "additionalContext": ...}}`. The start of a
+session may add a `"systemMessage"`, which is for the user: what dreams changed. If yours wants
 plain text, `remfold recall "the prompt"` prints just that, or nothing. Tool calls are not logged
 this way. A session whose end is never reported is closed when it is idle, by the next
 [automatic dream](#automatic-dreaming) or `remfold worker`.
@@ -354,6 +355,10 @@ waits for it.
 - Only your own settings file and the environment count for it, not a project's `.env`: a cloned
   repository could name its own server there. A project with a database of its own is not dreamed
   automatically.
+- The next session you start tells you what the dreams that ended before it did, once: which memory
+  files changed, whether text in them was replaced, and the commands to look at each dream or undo it.
+  It also says if the last one failed, could not read a session, or waits for your approval. Only you
+  see it, not the model. `REMFOLD_DREAM_NOTICE=false` turns it off.
 - `remfold inspect` lists the dreams, and `remfold doctor` says if they fail or don't run.
 
 If you set Remfold up before 0.1.7, run `remfold setup claude-code` again to turn it on. You don't

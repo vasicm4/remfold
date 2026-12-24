@@ -2,7 +2,8 @@
 cannot do on its own.
 
 - `remfold hook session-start` (SessionStart): adds the memory prompt (usage
-  instructions plus memory.md) to the session's context.
+  instructions plus memory.md) to the session's context, and tells the user what
+  dreams did since the last one. See `remfold.dream.notice`.
 - `remfold hook user-prompt` (UserPromptSubmit): adds what earlier sessions said
   about the prompt, if anything is close enough to it. See `remfold.recall`.
 - `remfold hook session-end` (SessionEnd): logs the session's transcript as an
@@ -201,15 +202,34 @@ async def _connect() -> "Remfold":
 
 
 async def session_start(namespace: str, payload: dict[str, Any]) -> dict[str, Any] | None:
-    """The SessionStart hook's output: the memory prompt as additional context."""
+    """The SessionStart hook's output: the memory prompt as additional context,
+    and what there is to tell the user."""
     memory = await _connect()
     try:
         prompt = await memory.memory_prompt(namespace, cwd=payload.get("cwd"))
+        notice = await _notice(memory, namespace, payload)
         async with memory.pool.connection() as conn:
             await start_if_due(conn, memory.settings, namespace)
     finally:
         await memory.close()
-    return _context(payload, "SessionStart", prompt)
+    out = _context(payload, "SessionStart", prompt)
+    return out | {"systemMessage": notice} if notice else out
+
+
+async def _notice(memory: "Remfold", namespace: str, payload: dict[str, Any]) -> str | None:
+    """What dreams did, for the user. Never raises: the session needs its memory."""
+    from remfold.dream.notice import attended, take_notice
+
+    # After a compaction the session goes on, in the middle of the work.
+    if not memory.settings.dream_notice or payload.get("source") == "compact":
+        return None
+    if payload.get("agent_id") or not attended():
+        return None
+    try:
+        return await take_notice(memory.pool, namespace)
+    except Exception as exc:
+        print(f"remfold: no notice of dreams: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return None
 
 
 async def user_prompt(
