@@ -290,6 +290,7 @@ class MemoryPlugin:
 
         if self._episode_id is not None:
             self._own.add(self._episode_id)
+        cwd = self._metadata.get("cwd")
         try:
             found = await self._recall(
                 self.namespace,
@@ -297,7 +298,7 @@ class MemoryPlugin:
                 episodes=self._own,
                 shown=self._shown,
                 told=self._told,
-                cwd=self._metadata.get("cwd"),
+                cwd=cwd if isinstance(cwd, str) else None,
             )
         except Exception:
             if self.strict:
@@ -306,7 +307,7 @@ class MemoryPlugin:
             return ""
         self._shown |= {(f.episode_id, f.seq) for f in found if isinstance(f, RecalledStep)}
         text = render(found) if found else ""
-        self._told += text
+        self._told += f"\n{text}\n"
         return text
 
     # ------------------------------------------------------------ step logger

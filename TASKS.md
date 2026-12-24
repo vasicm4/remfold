@@ -563,6 +563,7 @@ Known and left for later:
   - Notes:
     - `recall.py`: `nearest_lines`, and `search` for lines and messages together. The prompt's vector is there already, so there is no further model call. No migration, and nothing to embed again: a file's title or path before the line didn't help.
     - A block of its own before the messages, labelled as in search (`[file projects/falcon.md:12]`). Its introduction says that rules in it are instructions; that of messages says they are not. Past 9,000 characters, messages are dropped first.
+    - A line comes with the section and the list items it stands under: `[file workflows/db.md:6] (under Production > Never do this:): ...`.
     - Files of other projects are left out in the query, and never recalled.
     - Nothing twice: a line counts as shown if its text is in the transcript since the last compaction, wherever it came from. By text, since lines move, and one that has changed is new. Claude Code's transcript has what hooks add, escaped once. If the memory index is not in it (another format, or not written yet), the files that the session prompt has in full are left out.
     - `REMFOLD_RECALL_LINES` (default 5) and `REMFOLD_RECALL_LINES_MIN_SIMILARITY`. With `REMFOLD_RECALL_STEPS=0`, lines are off too unless set: that turned all of recall off before.
@@ -578,12 +579,19 @@ Known and left for later:
     - The plan asked for at most 1 in 15 for both together. Messages alone are past that here, as the made-up sessions hold many short general ones. Lines add 0 and 1, so they went in.
     - 10,000 lines and a transcript of 20 MB: 0.04 s.
   - Checked with the real Claude Code 2.1.358 and nomic-embed-text: answered from line 64 of a long file in one turn, without a tool; not repeated in the next prompt; the like line of another repository stayed out; nothing for an unrelated prompt.
-  - A check of the code before the commit found two bugs, now tested: a long line the agent had found by its own search was recalled again, and 12 long lines with long paths went over the limit.
+  - Bug hunts before the merge found six bugs, each reproduced first and now guarded in `tests/test_recall_lines.py`:
+    - "Reset the staging database" was recalled without the "Never do this:" above it, and "indent with tabs" without its "## Go".
+    - A correction that is part of the old line ("port is 80" after "port is 8080") counted as told, so the session went on with the old one.
+    - A long line that the agent had found by its own search was recalled again.
+    - Twelve long lines with long paths went over the limit.
+    - In the SDK, a `cwd` that is no text stopped recall.
+    - `REMFOLD_RECALL_STEPS=0`, which turned all of recall off, would have left lines on.
   - Known limits:
     - Small, and made up by the author. A large memory has more near misses.
     - Rules that hold for all work are found worst ("write a script" and the /tmp rule: 0.578 with nomic). They belong in `preferences/`, which goes into the session prompt first.
     - Not run in Codex, which was not installed.
     - A line and the message it was taken from may both be recalled.
+    - What `search_memory` finds in a file is still shown without what it stands under. The agent can fetch the file.
     - `remfold calibrate` measures messages only. For a model with no cutoff of its own for lines, that of messages is used.
 
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.

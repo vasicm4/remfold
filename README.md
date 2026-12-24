@@ -238,7 +238,8 @@ Many prompts get nothing. If you set Remfold
 up before this existed, run `remfold setup claude-code` again to get the hook.
 
 - A session starts with the short memory files, as many as fit in 2,000 characters. Lines are
-  recalled from the others, so that the agent does not have to think of looking there.
+  recalled from the others, so that the agent does not have to think of looking there. A line comes
+  with the section it is in.
 - Of earlier sessions, only what you and the agent wrote is recalled, not tool output. Nothing is
   added twice in a session (until it is compacted). Very short prompts are not searched for.
 - It delays each prompt by about half a second to a second. With the database or the embedding

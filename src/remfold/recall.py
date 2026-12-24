@@ -37,6 +37,7 @@ import psycopg
 from pgvector import Vector
 
 from remfold.config import Settings
+from remfold.core.chunking import chunk_markdown, is_list_item
 from remfold.core.episodes import storable
 from remfold.core.files import FileStore
 from remfold.core.query_embed import embed_query
@@ -79,7 +80,13 @@ _WORD = re.compile(rf"[{_CJK}]|[^\W{_CJK}]+")
 _COMPACTED = (b'"subtype":"compact_boundary"', b'"type":"compacted"')
 _LABEL = re.compile(rb"session ([0-9a-f-]{36}), step (\d+),")
 _LIST_MARKER = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s+")
+_HEADING = re.compile(r"^(#{1,6})\s+(.*)")
 _SESSION_PROMPT = b"<memory_index>"
+# What is around an entry that a text or transcript has whole. "The port is 80"
+# is not told to somebody who read "The port is 8080".
+_BEFORE = re.compile(rb'(?:^|\n|\\n|"|\t|[-*+] |\d[.)] |\] |: )[ \t]*$')
+_AFTER = re.compile(rb'[ \t\r]*(?:$|\n|\\n|\\r|"|\(\+\d+ more\))')
+_AROUND = 40
 
 INTRO = """\
 Messages from earlier sessions that may bear on this prompt, found by automatic \
@@ -117,6 +124,7 @@ class RecalledLine:
     line_end: int
     content: str
     similarity: float
+    under: str = ""  # the heading and list items it stands under
 
 
 Recalled = RecalledStep | RecalledLine
@@ -310,15 +318,54 @@ def was_told(line: str, told: str | bytes) -> bool:
     in one of the forms that it is shown in. Where it was does not matter: lines
     move, and one that has changed is new."""
     entry = _LIST_MARKER.sub("", line).strip()
-    forms = {entry, _shown_as(entry), one_line(line, SEARCH_CHARS)}
+    forms = {entry, _shown_as(entry), _LIST_MARKER.sub("", one_line(line, SEARCH_CHARS))}
     if isinstance(told, str):
-        return any(form in told for form in forms)
-    return any(json.dumps(f, ensure_ascii=False)[1:-1].encode() in told for f in forms)
+        text = told.encode("utf-8", "replace")
+        return any(_has_whole(text, form.encode()) for form in forms)
+    return any(_has_whole(told, json.dumps(f, ensure_ascii=False)[1:-1].encode()) for f in forms)
+
+
+def _has_whole(told: bytes, entry: bytes) -> bool:
+    start = told.find(entry)
+    while start >= 0:
+        end = start + len(entry)
+        before = told[max(0, start - _AROUND) : start]
+        if _BEFORE.search(before) and _AFTER.match(told[end : end + _AROUND]):
+            return True
+        start = told.find(entry, start + 1)
+    return False
+
+
+def place_of(content: str, line_start: int) -> str:
+    """What the entry at `line_start` of a file stands under: "tabs" is one thing
+    under "Go", and "reset the database" another under "Never do this:". The
+    title of the file is left out, as its path says the same."""
+    under: list[str] = []
+    indent, in_list = 0, False
+    for chunk in reversed(chunk_markdown(content)):
+        first = chunk.text.split("\n", 1)[0].expandtabs(4)
+        depth = len(first) - len(first.lstrip())
+        if chunk.line_start == line_start:
+            indent, in_list = depth, is_list_item(first) or depth > 0
+        if chunk.line_start >= line_start:
+            continue
+        if heading := _HEADING.match(chunk.text):
+            if len(heading[1]) > 1:
+                under.append(heading[2].strip(" #"))
+            break
+        if not in_list:
+            continue
+        introduces = not is_list_item(first) and chunk.text.rstrip().endswith(":")
+        if depth < indent or introduces:
+            under.append(_LIST_MARKER.sub("", chunk.text).strip())
+            indent, in_list = depth, not introduces
+    return " > ".join(one_line(text, 120) for text in reversed(under))
 
 
 # Headings say what the lines below are about, but nothing by themselves.
 _NEAREST_LINES = r"""
-SELECT f.path, c.line_start, c.line_end, c.text, 1 - (c.embedding <=> %(v)s::vector) AS similarity
+SELECT f.id, f.path, c.line_start, c.line_end, c.text,
+       1 - (c.embedding <=> %(v)s::vector) AS similarity
 FROM memory_chunks c JOIN memory_files f ON f.id = c.file_id
 WHERE c.namespace = %(ns)s AND c.embedding IS NOT NULL
   AND c.text !~ '^#{1,6}(\s|$)' AND c.file_id <> ALL (%(without)s)
@@ -351,17 +398,24 @@ async def nearest_lines(
             "without": await _left_out(conn, namespace, cwd, given),
         }
         rows = await (await conn.execute(_NEAREST_LINES, params)).fetchall()
-    found: list[RecalledLine] = []
-    seen = set()
-    for line in (RecalledLine(*row) for row in rows):
-        if line.similarity < least or len(found) == limit:
-            break
-        text = _same(_LIST_MARKER.sub("", line.content))
-        if text in seen or len(_WORD.findall(text)) < MIN_LINE_WORDS:
-            continue
-        seen.add(text)
-        if not was_told(line.content, told):
-            found.append(line)
+        new: list[tuple[int, RecalledLine]] = []
+        seen = set()
+        for file, line in ((row[0], RecalledLine(*row[1:])) for row in rows):
+            if line.similarity < least or len(new) == limit:
+                break
+            text = _same(_LIST_MARKER.sub("", line.content))
+            if text in seen or len(_WORD.findall(text)) < MIN_LINE_WORDS:
+                continue
+            seen.add(text)
+            if not was_told(line.content, told):
+                new.append((file, line))
+        if not new:
+            return []
+        files = await conn.execute(
+            "SELECT id, content FROM memory_files WHERE id = ANY (%s)", ([file for file, _ in new],)
+        )
+        contents = dict(await files.fetchall())
+    found = [replace(line, under=place_of(contents[file], line.line_start)) for file, line in new]
     return sorted(found, key=lambda line: (line.path, line.line_start))
 
 
@@ -495,7 +549,9 @@ def render(found: Sequence[Recalled]) -> str:
         listed = []
         for line in lines:
             entry = _shown_as(_LIST_MARKER.sub("", line.content))
-            listed.append(f"- {file_label(line.path, line.line_start, line.line_end)} {entry}")
+            under = f" (under {defuse(line.under, 'recalled_memory')}):" if line.under else ""
+            label = file_label(line.path, line.line_start, line.line_end)
+            listed.append(f"- {label}{under} {entry}")
         blocks.append(_block(LINES_INTRO, "recalled_memory", listed))
     if steps:
         listed = []

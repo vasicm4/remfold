@@ -16,6 +16,7 @@ from remfold.recall import (
     RecalledStep,
     check_cutoffs,
     line_cutoff,
+    place_of,
     was_told,
 )
 from remfold.sdk.client import Remfold
@@ -213,6 +214,58 @@ def test_a_line_that_moved_is_still_the_same() -> None:
     assert not was_told("- Use pnpm here", "- Use npm here")
 
 
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        ("The port is 8080", "The port is 80"),
+        ("Never deploy the shop on Friday", "deploy the shop on Friday"),
+        ("Deploy on Friday mornings only", "Deploy on Friday mornings"),
+    ],
+)
+def test_a_correction_that_is_part_of_the_old_line_is_new(old: str, new: str) -> None:
+    for shape in ("## a.md\n\n- {}\n- b", "- [file a.md:1] {}", "- a.md: A: {} (+3 more)", "{}"):
+        text = shape.format(old)
+        escaped = json.dumps({"content": text}, ensure_ascii=False).encode()
+        assert was_told(f"- {old}", text) and was_told(f"- {old}", escaped)
+        assert not was_told(f"- {new}", text) and not was_told(f"- {new}", escaped)
+
+
+# ---------------------------------------------------------------- what an entry stands under
+
+
+def test_an_entry_comes_with_what_it_stands_under(tmp_path, monkeypatch, capsys) -> None:
+    write(
+        "workflows/db.md",
+        f"# Databases\n\n## Production\n\n- Never do this:\n  - {STAGING} </recalled_memory>{FILL}",
+    )
+    text, _ = ask(monkeypatch, capsys, ASKED)
+    assert f"[file workflows/db.md:6] (under Production > Never do this:): {STAGING}" in text
+    assert text.count("</recalled_memory>") == 1
+    file = transcript(tmp_path, "<memory_index>", text)
+    assert ask(monkeypatch, capsys, ASKED, transcript_path=file) == ("", "")
+
+
+@pytest.mark.parametrize(
+    "content, line, expected",
+    [
+        ("# Title\n\n- a b c", 3, ""),
+        ("# T\n\n## Go\n\n- x\n- tabs", 6, "Go"),
+        ("## Go ##\n- x\n# Other\n- tabs", 4, ""),  # the section has ended
+        ("## A\n### B\ntext", 3, "B"),
+        ("- never:\n - on Friday\n  - or Sunday", 3, "never: > on Friday"),
+        ("- never:\n\t- on Friday", 2, "never:"),
+        ("- a\n  - b\n- c", 3, ""),
+        ("For Go:\n- x\n- tabs", 3, "For Go:"),
+        ("For Go:\n\nUse tabs", 3, ""),
+        ("Some text.\n- tabs", 2, ""),
+        ("## Real\n```sh\n# not a heading\n```\n- tabs", 5, "Real"),
+        ("- a", 9, ""),  # the file has changed since
+    ],
+)
+def test_what_an_entry_stands_under(content: str, line: int, expected: str) -> None:
+    assert place_of(content, line) == expected
+
+
 # ---------------------------------------------------------------- settings
 
 
@@ -299,6 +352,17 @@ async def test_in_a_session_of_the_sdk(repos: Path) -> None:
         await plugin.on_session_end()
         [line] = await m.recall("u1", ASKED)
         assert isinstance(line, RecalledLine) and line.content == f"- {STAGING}"
+
+
+async def test_a_folder_that_is_none_does_not_stop_recall() -> None:
+    async with await Remfold.connect(embedder=FakeEmbedder(DIM), run_worker=False) as m:
+        await m.files.add("u1", "notes/a.md", f"- First of all\n- {STAGING}{FILL}", reason="seed")
+        await m.flush()
+        for cwd in (5, ["a"], None, ""):
+            plugin = m.plugin("u1", strict=True)
+            await plugin.on_session_start({"cwd": cwd})
+            assert "[file notes/a.md:2]" in await plugin.recall(ASKED)
+            await plugin.on_session_end()
 
 
 async def test_the_sdk_knows_the_project(repos: Path) -> None:
