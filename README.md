@@ -373,6 +373,25 @@ Python: `memory.dream(ns, review=True)`, `memory.review(ns)`, `memory.approve_dr
 
 The worker also closes sessions idle for `REMFOLD_EPISODE_IDLE_HOURS` (default 12), so a crashed agent's session still gets dreamed. From Python, call `await memory.dream("alice")`.
 
+## Change memory by hand
+
+```bash
+remfold edit preferences/coding.md      # in $EDITOR; a path that is not there yet makes a new file
+remfold edit old/notes.md --delete      # remove a file
+remfold import ./memory                 # what it would import from a folder of markdown files
+remfold import ./memory --yes           # import them
+remfold import CLAUDE.md --to preferences/coding.md --yes
+```
+
+Each change is a version by `user` in the file's history (`remfold inspect <path>`), with the
+`--reason` you give. If an agent or a dream changes the file while you edit it, nothing is
+overwritten: `edit` says so, and where it kept your text.
+
+`import` is the way back from `export`, and a start from notes you already have. A folder's files
+keep their paths (`--to` puts them in a folder of memory). Files that memory has with another text
+are left alone unless you add `--replace`, and files that only memory has are never touched.
+Secrets in what you import are not masked, but you are warned about those it recognises.
+
 ## Forgetting
 
 `delete_memory` changes the current files only: the text stays in past sessions, which search

@@ -482,6 +482,17 @@ Known and left for later:
     - A dream that was killed can only be rolled back once another dream has started.
     - With the database down, `remfold mcp` prints why at once but only exits when its client writes or closes its input.
 
+- [x] **T44 `remfold edit` and `remfold import`:** change memory by hand, and start from notes that exist · ← T21
+  - Done when a wrong line can be fixed without an agent, and an export imported elsewhere gives the same files
+  - Why: only agents and dreams could change memory. `export` had no way back.
+  - Notes:
+    - `src/remfold/edit.py`. The editor gets a private temporary copy, with no connection or lock held. Saving compares the text, not the version, with what was opened, since a file made again starts at version 1. What was written is kept, and its place printed, whenever it can't be saved.
+    - An emptied file is refused rather than removed: that is as likely an editor that failed. `--delete` removes.
+    - Whether a new path can be used is checked before the editor opens.
+    - `src/remfold/importer.py`. Like `forget` and `backfill`, it only reports without `--yes`, by doing the same and rolling back. One file that can't be read or stored doesn't stop the others.
+    - No merging of two texts: a line edited in an export would come back next to its old version.
+  - Known limits: files that are not `.md` are skipped (one at a time works, with `--to`), and secrets are reported, not masked.
+
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 
 ## Gaps found in the original plan
