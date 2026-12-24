@@ -10,19 +10,26 @@ into an error result instead of an exception, so the agent can retry.
 """
 
 from dataclasses import dataclass
-from datetime import UTC
+from datetime import UTC, date, datetime
 from typing import Any, Literal
 from uuid import UUID
 
 from psycopg import DataError
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
+from remfold.core.chunking import clip, one_line
 from remfold.core.episodes import EpisodeNotFound, EpisodeStore
 from remfold.core.files import ChangedBy, FileNotFound, FileStore, MemoryFile, MemoryFileError
 from remfold.core.index import INDEX_PATH
 from remfold.core.search import ChunkHit, Searcher, StepHit
 
-SNIPPET_CHARS = 400
 TRANSCRIPT_STEP_CHARS = 2000
 TRANSCRIPT_MAX_CHARS = 30_000
 
@@ -45,6 +52,46 @@ class SearchMemoryArgs(_Args):
         "'episodic' searches transcripts of past sessions, 'all' searches both.",
     )
     k: int = Field(default=8, ge=1, le=50, description="How many matches to return.")
+    project: str | None = Field(
+        default=None,
+        description="Only this project: sessions in it, and its own memory files. The name of "
+        "its repository's folder, e.g. 'falcon'.",
+    )
+    since: str | None = Field(
+        default=None,
+        description="Only what was said on or after this day, as YYYY-MM-DD, e.g. for 'what "
+        "did we decide last week'. Memory files have no dates, so they are not searched then.",
+    )
+    until: str | None = Field(
+        default=None, description="Only what was said on or before this day, as YYYY-MM-DD."
+    )
+
+    @field_validator("project", "since", "until", mode="before")
+    @classmethod
+    def _blank_is_none(cls, value: object) -> object:  # some models fill in every argument
+        return None if isinstance(value, str) and not value.strip() else value
+
+    @field_validator("since", "until")
+    @classmethod
+    def _is_a_day(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            when = datetime.fromisoformat(value.strip())
+            if when.tzinfo:  # days are in UTC, like those that sessions are shown with
+                when = when.astimezone(UTC)
+            return when.date().isoformat()
+        except (ValueError, OverflowError):
+            raise ValueError(f"not a day such as 2026-12-31: {value!r}") from None
+
+    def where(self) -> str:
+        """What the search is narrowed to, for the line above the matches."""
+        parts = [f" in the project {one_line(self.project, 80)}"] if self.project else []
+        if self.since or self.until:
+            parts.append(" in sessions")
+            parts += [f" since {self.since}"] if self.since else []
+            parts += [f" until {self.until}"] if self.until else []
+        return "".join(parts)
 
 
 class FetchMemoryArgs(_Args):
@@ -172,14 +219,6 @@ class ToolOutput:
     is_error: bool = False
 
 
-def _clip(text: str, limit: int) -> str:
-    return text if len(text) <= limit else text[:limit] + f" [... {len(text) - limit} more]"
-
-
-def one_line(text: str, limit: int = SNIPPET_CHARS) -> str:
-    return _clip(" ".join(text.split()), limit)
-
-
 def step_label(episode_id: UUID, seq: int, role: str, when: str) -> str:
     """Where a step is from. Recall also finds it by this in a transcript."""
     return f"[session {episode_id}, step {seq}, {role}, {when}]"
@@ -190,14 +229,15 @@ def file_label(path: str, line_start: int, line_end: int) -> str:
     return f"[file {path}:{line_start}{f'-{line_end}' if line_end != line_start else ''}]"
 
 
-def format_hits(query: str, hits: list[ChunkHit | StepHit]) -> str:
+def format_hits(query: str, hits: list[ChunkHit | StepHit], where: str = "") -> str:
     if not hits:
-        return f"No memories match {query!r}."
-    lines = [f"{len(hits)} match{'es' if len(hits) != 1 else ''} for {query!r}:"]
+        return f"No memories match {query!r}{where}."
+    lines = [f"{len(hits)} match{'es' if len(hits) != 1 else ''} for {query!r}{where}:"]
     for n, hit in enumerate(hits, start=1):
         if isinstance(hit, ChunkHit):
             label = file_label(hit.path, hit.line_start, hit.line_end)
-            lines.append(f"{n}. {label} {one_line(hit.text)}")
+            under = f" (under {hit.under}):" if hit.under else ""
+            lines.append(f"{n}. {label}{under} {one_line(hit.text)}")
         else:
             when = hit.created_at.astimezone(UTC).date().isoformat()
             label = step_label(hit.episode_id, hit.seq, hit.role.value, when)
@@ -249,8 +289,16 @@ class MemoryTools:
         return ToolOutput(text)
 
     async def search_memory(self, args: SearchMemoryArgs) -> str:
-        hits = await self.searcher.search(self.namespace, args.query, scope=args.scope, k=args.k)
-        return format_hits(args.query, hits)
+        hits = await self.searcher.search(
+            self.namespace,
+            args.query,
+            scope=args.scope,
+            k=args.k,
+            project=args.project,
+            since=date.fromisoformat(args.since) if args.since else None,
+            until=date.fromisoformat(args.until) if args.until else None,
+        )
+        return format_hits(args.query, hits, args.where())
 
     async def fetch_memory(self, args: FetchMemoryArgs) -> str:
         if args.id is not None:
@@ -293,7 +341,7 @@ class MemoryTools:
         except ValueError:
             raise EpisodeNotFound(raw_id) from None
         transcript = await self.episodes.fetch_transcript(self.namespace, episode_id)
-        return _clip(transcript.render(max_step_chars=TRANSCRIPT_STEP_CHARS), TRANSCRIPT_MAX_CHARS)
+        return clip(transcript.render(max_step_chars=TRANSCRIPT_STEP_CHARS), TRANSCRIPT_MAX_CHARS)
 
     async def _fetch_path(self, path: str) -> str:
         if path.strip().lstrip("/") == INDEX_PATH:

@@ -409,6 +409,25 @@ Python: `memory.dream(ns, review=True)`, `memory.review(ns)`, `memory.approve_dr
 
 The worker also closes sessions idle for `REMFOLD_EPISODE_IDLE_HOURS` (default 12), so a crashed agent's session still gets dreamed. From Python, call `await memory.dream("alice")`.
 
+## Search memory yourself
+
+```bash
+remfold search which cache do we use                   # memory files and past sessions
+remfold search deploys --project .                     # only the project you are in, or a name
+remfold search cache --since 2026-12-14 --until 2026-12-20
+remfold search deploys --files                         # or --sessions; -k 20 for more matches
+remfold inspect --session <id>                         # all of a session that it found
+```
+
+Your agent has the same filters in `search_memory`, so it can look up "what did we decide about the
+cache last week".
+
+- `--project` finds the sessions run in a repository and [its own memory files](#memory-of-one-project).
+  Repositories whose folders have the same name count as one.
+- `--since` and `--until` include the day you give, in UTC, like the dates in the results. Lines of
+  memory files have no dates, so with either only sessions are searched.
+- With the embedding model down, it searches by keyword and says so.
+
 ## Change memory by hand
 
 ```bash

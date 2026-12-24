@@ -122,8 +122,13 @@ def build_server(namespace: str, connect: ConnectFn, *, cwd: str | None = None) 
             Literal["episodic", "derived", "all"], Field(description=_desc(S, "scope"))
         ] = "all",
         k: Annotated[int, Field(ge=1, le=50, description=_desc(S, "k"))] = 8,
+        project: Annotated[str | None, Field(description=_desc(S, "project"))] = None,
+        since: Annotated[str | None, Field(description=_desc(S, "since"))] = None,
+        until: Annotated[str | None, Field(description=_desc(S, "until"))] = None,
     ) -> str:
-        return await run("search_memory", {"query": query, "scope": scope, "k": k})
+        args = {"query": query, "scope": scope, "k": k}
+        args |= {"project": project, "since": since, "until": until}
+        return await run("search_memory", args)
 
     async def fetch_memory(
         id: Annotated[str | None, Field(description=_desc(F, "id"))] = None,

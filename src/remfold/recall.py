@@ -37,7 +37,8 @@ import psycopg
 from pgvector import Vector
 
 from remfold.config import Settings
-from remfold.core.chunking import chunk_markdown, is_list_item
+from remfold.core.chunking import LIST_MARKER, one_line, place_of
+from remfold.core.chunking import SNIPPET_CHARS as SEARCH_CHARS
 from remfold.core.episodes import storable
 from remfold.core.files import FileStore
 from remfold.core.query_embed import embed_query
@@ -45,8 +46,7 @@ from remfold.core.redact import SecretRedactor
 from remfold.core.search import HNSW_SETTINGS
 from remfold.plugins import defuse, is_typed, prompt_files
 from remfold.projects import known_projects, owner, project_name, project_slug, same_project
-from remfold.tools import SNIPPET_CHARS as SEARCH_CHARS
-from remfold.tools import file_label, one_line, step_label
+from remfold.tools import file_label, step_label
 from remfold.turns import OneConnection
 
 # mistral-embed: on 18 prompts about earlier work and 15 others, written for
@@ -79,8 +79,6 @@ _WORD = re.compile(rf"[{_CJK}]|[^\W{_CJK}]+")
 # How the transcripts of Claude Code and Codex mark it.
 _COMPACTED = (b'"subtype":"compact_boundary"', b'"type":"compacted"')
 _LABEL = re.compile(rb"session ([0-9a-f-]{36}), step (\d+),")
-_LIST_MARKER = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s+")
-_HEADING = re.compile(r"^(#{1,6})\s+(.*)")
 _SESSION_PROMPT = b"<memory_index>"
 # What is around an entry that a text or transcript has whole. "The port is 80"
 # is not told to somebody who read "The port is 8080".
@@ -317,8 +315,8 @@ def was_told(line: str, told: str | bytes) -> bool:
     """Whether `told`, a text or a transcript, has this entry of a memory file,
     in one of the forms that it is shown in. Where it was does not matter: lines
     move, and one that has changed is new."""
-    entry = _LIST_MARKER.sub("", line).strip()
-    forms = {entry, _shown_as(entry), _LIST_MARKER.sub("", one_line(line, SEARCH_CHARS))}
+    entry = LIST_MARKER.sub("", line).strip()
+    forms = {entry, _shown_as(entry), LIST_MARKER.sub("", one_line(line, SEARCH_CHARS))}
     if isinstance(told, str):
         text = told.encode("utf-8", "replace")
         return any(_has_whole(text, form.encode()) for form in forms)
@@ -334,32 +332,6 @@ def _has_whole(told: bytes, entry: bytes) -> bool:
             return True
         start = told.find(entry, start + 1)
     return False
-
-
-def place_of(content: str, line_start: int) -> str:
-    """What the entry at `line_start` of a file stands under: "tabs" is one thing
-    under "Go", and "reset the database" another under "Never do this:". The
-    title of the file is left out, as its path says the same."""
-    under: list[str] = []
-    indent, in_list = 0, False
-    for chunk in reversed(chunk_markdown(content)):
-        first = chunk.text.split("\n", 1)[0].expandtabs(4)
-        depth = len(first) - len(first.lstrip())
-        if chunk.line_start == line_start:
-            indent, in_list = depth, is_list_item(first) or depth > 0
-        if chunk.line_start >= line_start:
-            continue
-        if heading := _HEADING.match(chunk.text):
-            if len(heading[1]) > 1:
-                under.append(heading[2].strip(" #"))
-            break
-        if not in_list:
-            continue
-        introduces = not is_list_item(first) and chunk.text.rstrip().endswith(":")
-        if depth < indent or introduces:
-            under.append(_LIST_MARKER.sub("", chunk.text).strip())
-            indent, in_list = depth, not introduces
-    return " > ".join(one_line(text, 120) for text in reversed(under))
 
 
 # Headings say what the lines below are about, but nothing by themselves.
@@ -403,7 +375,7 @@ async def nearest_lines(
         for file, line in ((row[0], RecalledLine(*row[1:])) for row in rows):
             if line.similarity < least or len(new) == limit:
                 break
-            text = _same(_LIST_MARKER.sub("", line.content))
+            text = _same(LIST_MARKER.sub("", line.content))
             if text in seen or len(_WORD.findall(text)) < MIN_LINE_WORDS:
                 continue
             seen.add(text)
@@ -548,7 +520,7 @@ def render(found: Sequence[Recalled]) -> str:
     if lines:
         listed = []
         for line in lines:
-            entry = _shown_as(_LIST_MARKER.sub("", line.content))
+            entry = _shown_as(LIST_MARKER.sub("", line.content))
             under = f" (under {defuse(line.under, 'recalled_memory')}):" if line.under else ""
             label = file_label(line.path, line.line_start, line.line_end)
             listed.append(f"- {label}{under} {entry}")

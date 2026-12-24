@@ -1,7 +1,7 @@
 """Command-line entry point:
 
 remfold init | setup | doctor | mcp | hook | backfill | dream | review | worker | inspect |
-edit | rollback | forget | export | import | recall | calibrate
+edit | rollback | forget | export | import | search | recall | calibrate
 """
 
 import argparse
@@ -9,7 +9,7 @@ import math
 import os
 import sys
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from remfold import __version__
 from remfold.banner import print_banner
@@ -75,6 +75,27 @@ def build_parser() -> argparse.ArgumentParser:
     recall.add_argument("prompt", nargs="?", help="read from stdin if left out")
     _ns_arg(recall)
     recall.set_defaults(func=_cmd_recall)
+
+    search = sub.add_parser("search", help="search memory files and past sessions")
+    search.add_argument("query", type=_given, nargs="+", help="what to look for, in plain words")
+    _ns_arg(search)
+    search.add_argument(
+        "--project",
+        type=_given,
+        metavar="NAME",
+        help="only this project: its name, or a path to it such as . for the one you are in",
+    )
+    search.add_argument(
+        "--since", type=_given, metavar="YYYY-MM-DD", help="only what was said from this day on"
+    )
+    search.add_argument(
+        "--until", type=_given, metavar="YYYY-MM-DD", help="only what was said up to this day"
+    )
+    where = search.add_mutually_exclusive_group()
+    where.add_argument("--files", action="store_true", help="only memory files")
+    where.add_argument("--sessions", action="store_true", help="only past sessions")
+    search.add_argument("-k", type=int, default=8, help="how many matches (default 8, at most 50)")
+    search.set_defaults(func=_cmd_search)
 
     calibrate = sub.add_parser(
         "calibrate", help="measure how similar a message has to be to be recalled"
@@ -159,10 +180,14 @@ def build_parser() -> argparse.ArgumentParser:
     worker.add_argument("--once", action="store_true", help="one tick, then exit")
     worker.set_defaults(func=_cmd_worker)
 
-    inspect = sub.add_parser("inspect", help="show memory, a file's history, or a dream")
+    inspect = sub.add_parser("inspect", help="show memory, a file's history, a dream or a session")
     _ns_arg(inspect)
     inspect.add_argument("path", nargs="?", help="a memory file: its text and history")
-    inspect.add_argument(
+    one = inspect.add_mutually_exclusive_group()
+    one.add_argument(
+        "--session", type=_given, metavar="ID", help="one session: what was said in it"
+    )
+    one.add_argument(
         "--dream",
         type=_given,
         metavar="ID",
@@ -349,6 +374,61 @@ def _cmd_recall(args: argparse.Namespace) -> int:
     return _run("recall", run())
 
 
+def _cmd_search(args: argparse.Namespace) -> int:
+    import logging
+
+    from remfold.config import get_settings
+    from remfold.core.episodes import EpisodeStore
+    from remfold.core.files import FileStore
+    from remfold.core.query_embed import QueryEmbedder
+    from remfold.core.search import Searcher
+    from remfold.dream.review import printable
+    from remfold.projects import folder_slug
+    from remfold.recall import EMBED_TIMEOUT, connect
+    from remfold.tools import MemoryTools
+    from remfold.turns import OneConnection
+
+    project = args.project
+    if project and (project.startswith(("~", ".")) or "/" in project or os.sep in project):
+        project = folder_slug(os.path.expanduser(project))
+        if not project:  # not given would mean all of them
+            return _fail("search", f"{args.project} is not the folder of a project")
+    arguments = {
+        "query": " ".join(args.query),
+        "scope": "derived" if args.files else "episodic" if args.sessions else "all",
+        "k": args.k,
+        "project": project,
+        "since": args.since,
+        "until": args.until,
+    }
+
+    async def run() -> int:
+        s = get_settings()
+        embedder = QueryEmbedder(s, EMBED_TIMEOUT)
+        async with await connect(s) as conn:
+            pool: Any = OneConnection(conn)
+            tools = MemoryTools(
+                _namespace(args),
+                files=FileStore(pool),
+                episodes=EpisodeStore(pool),
+                searcher=Searcher(pool, embedder),
+            )
+            out = await tools.call("search_memory", arguments)
+        if out.is_error:
+            return _fail("search", out.text.removeprefix("Error: "))
+        if embedder.error:
+            print(f"remfold search: by keyword only: {embedder.error}", file=sys.stderr)
+        print(printable(out.text))
+        return 0
+
+    log = logging.getLogger("remfold.search")
+    log.disabled = True  # it would print a traceback; what went wrong is said above
+    try:
+        return _run("search", run())
+    finally:
+        log.disabled = False
+
+
 def _cmd_calibrate(args: argparse.Namespace) -> int:
     from remfold.calibrate import MIN_PROMPTS, calibrate, report, save
     from remfold.config import get_settings
@@ -404,6 +484,15 @@ async def _connect(run_worker: bool = False, init_schema: bool = False):  # noqa
     return await Remfold.connect(init_schema=init_schema, run_worker=run_worker, connect_timeout=10)
 
 
+def _flush() -> None:
+    """Python prints an error when it exits if what reads our output, such as
+    `head`, has stopped."""
+    try:
+        sys.stdout.flush()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
 def _run(command: str, coro) -> int:  # noqa: ANN001
     """Run a command's coroutine, turning expected failures into one line on stderr."""
     import asyncio
@@ -423,6 +512,8 @@ def _run(command: str, coro) -> int:  # noqa: ANN001
 
     try:
         return asyncio.run(coro)
+    except BrokenPipeError:
+        return 1  # main() deals with it
     except psycopg.OperationalError as exc:
         return _fail(command, f"cannot connect to the database: {exc}")
     except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn):
@@ -662,6 +753,8 @@ def _cmd_worker(args: argparse.Namespace) -> int:
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
     async def go() -> int:
+        from remfold.core.episodes import EpisodeNotFound
+        from remfold.dream.review import printable
         from remfold.dream.runs import DreamRunStore
         from remfold.inspect import dream_view, file_view, overview
 
@@ -678,6 +771,13 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             elif args.dream:
                 run = await runs.get(_uuid(args.dream))
                 print(dream_view(run))
+            elif args.session:
+                session_id = _uuid(args.session, "session")
+                try:
+                    session = await memory.episodes.fetch_transcript(ns, session_id)
+                except EpisodeNotFound:
+                    raise ValueError(f"no session {session_id} in namespace {ns}") from None
+                print(printable(session.render()))
             elif args.path:
                 print(await file_view(memory.files, ns, args.path))
             else:
@@ -926,6 +1026,7 @@ def main(argv: list[str] | None = None) -> int:
         show_notice()
         return _call(args)
     code = _call(args)
+    _flush()
     show_notice()
     return code
 
