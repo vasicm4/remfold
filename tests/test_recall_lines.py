@@ -251,7 +251,7 @@ def test_an_entry_comes_with_what_it_stands_under(tmp_path, monkeypatch, capsys)
         ("# Title\n\n- a b c", 3, ""),
         ("# T\n\n## Go\n\n- x\n- tabs", 6, "Go"),
         ("## Go ##\n- x\n# Other\n- tabs", 4, ""),  # the section has ended
-        ("## A\n### B\ntext", 3, "B"),
+        ("## A\n### B\ntext", 3, "A > B"),
         ("- never:\n - on Friday\n  - or Sunday", 3, "never: > on Friday"),
         ("- never:\n\t- on Friday", 2, "never:"),
         ("- a\n  - b\n- c", 3, ""),

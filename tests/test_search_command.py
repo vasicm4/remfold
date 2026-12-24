@@ -4,10 +4,12 @@
 import asyncio
 import hashlib
 import json
+import subprocess
+import sys
 from collections.abc import Iterator
 from datetime import UTC, date, datetime
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from psycopg_pool import AsyncConnectionPool
@@ -216,6 +218,48 @@ async def test_the_tool(pool: AsyncConnectionPool, searcher: Searcher) -> None:
 
 def test_days_with_a_time() -> None:
     assert SearchMemoryArgs(query="x", since="2026-12-20T10:00:00Z").since == "2026-12-20"
+    # Days are in UTC, as in the results.
+    assert SearchMemoryArgs(query="x", since="2026-12-20T01:00+05:00").since == "2026-12-19"
+    with pytest.raises(ValueError, match="not a day"):
+        SearchMemoryArgs(query="x", since="0001-01-01T00:00+05:00")
+
+
+def test_a_heading_is_not_under_the_section_before_it() -> None:
+    text = """# T
+
+## Python
+- ruff
+## Go
+- tabs
+### Tests
+- in tables
+  - with names
+## Rust
+# Other
+- x
+"""
+    lines = {
+        3: "", 4: "Python", 5: "", 6: "Go", 7: "Go", 8: "Go > Tests",
+        10: "", 11: "", 12: "",
+    }  # fmt: skip
+    assert chunking.places_of(text, lines) == lines
+
+
+@pytest.mark.parametrize("steps", [1, 5000])  # less, and more, than a pipe holds
+def test_a_reader_that_stops_early(memory: dict, steps: int) -> None:
+    async def add() -> UUID:
+        async with await Remfold.connect(embedder=FakeEmbedder(DIM), run_worker=False) as m:
+            said = [NewStep("user", "words " * 10, {}, None)] * steps
+            return (await m.episodes.log_episode(NS, said, {})).id
+
+    session = asyncio.run(add())
+    command = [sys.executable, "-m", "remfold.cli", "inspect", "--session", str(session)]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert process.stdout and process.stderr
+    process.stdout.close()
+    assert process.stderr.read() == b""
+    process.stderr.close()
+    assert process.wait(30) in (0, 1)
 
 
 def test_the_benchmark_has_the_tools_it_was_measured_with() -> None:

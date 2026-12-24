@@ -77,8 +77,11 @@ class SearchMemoryArgs(_Args):
         if value is None:
             return None
         try:
-            return datetime.fromisoformat(value.strip()).date().isoformat()
-        except ValueError:
+            when = datetime.fromisoformat(value.strip())
+            if when.tzinfo:  # days are in UTC, like those that sessions are shown with
+                when = when.astimezone(UTC)
+            return when.date().isoformat()
+        except (ValueError, OverflowError):
             raise ValueError(f"not a day such as 2026-12-31: {value!r}") from None
 
     def where(self) -> str:

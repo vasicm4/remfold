@@ -484,6 +484,15 @@ async def _connect(run_worker: bool = False, init_schema: bool = False):  # noqa
     return await Remfold.connect(init_schema=init_schema, run_worker=run_worker, connect_timeout=10)
 
 
+def _flush() -> None:
+    """Python prints an error when it exits if what reads our output, such as
+    `head`, has stopped."""
+    try:
+        sys.stdout.flush()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
 def _run(command: str, coro) -> int:  # noqa: ANN001
     """Run a command's coroutine, turning expected failures into one line on stderr."""
     import asyncio
@@ -503,6 +512,8 @@ def _run(command: str, coro) -> int:  # noqa: ANN001
 
     try:
         return asyncio.run(coro)
+    except BrokenPipeError:
+        return 1  # main() deals with it
     except psycopg.OperationalError as exc:
         return _fail(command, f"cannot connect to the database: {exc}")
     except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn):
@@ -1015,6 +1026,7 @@ def main(argv: list[str] | None = None) -> int:
         show_notice()
         return _call(args)
     code = _call(args)
+    _flush()
     show_notice()
     return code
 

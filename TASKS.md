@@ -610,6 +610,11 @@ Known and left for later:
     - `--project /` has no name, so everything was searched as if no project had been given.
     - 50 matches in a file of 10,000 lines took 1.75 s, as the file was read again for each; now 0.14 s.
     - The command's connection didn't know the vector type, so its searches failed.
+    - A heading that was found was shown as under the section before it: "## Go" under "Python".
+    - `since` and `until` with a time zone kept the local day, although days are in UTC, so sessions were missed.
+    - From T49: a line under "## Go" and "### Tests" was shown as under "Tests" only, in recall too. Now `Go > Tests`.
+    - From before: `remfold ... | head` ended in a "Broken pipe" error if `head` had read enough.
+  - A narrowed search was compared with sorting every message by hand, on five days of a project among 30,000 messages: the same 20 each time.
   - Known limits:
     - Repositories whose folders have the same name are one project, as in `projects/`.
     - Without git, a project is the very folder a session ran in, not those below it.

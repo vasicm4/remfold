@@ -128,17 +128,24 @@ def places_of(content: str, lines: Iterable[int]) -> dict[int, str]:
 def _place(chunks: list[Chunk], line_start: int) -> str:
     under: list[str] = []
     indent, in_list = 0, False
+    level = 7  # of the nearest heading so far; one above it has a lower one
     upto = bisect_right(chunks, line_start, key=lambda c: c.line_start)
     for chunk in reversed(chunks[:upto]):
         first = chunk.text.split("\n", 1)[0].expandtabs(4)
         depth = len(first) - len(first.lstrip())
+        heading = _HEADING_TEXT.match(chunk.text)
         if chunk.line_start == line_start:
             indent, in_list = depth, is_list_item(first) or depth > 0
+            level = len(heading[1]) if heading else level
             continue
-        if heading := _HEADING_TEXT.match(chunk.text):
-            if len(heading[1]) > 1:
+        if heading:
+            in_list = False
+            if len(heading[1]) == 1:
+                break
+            if len(heading[1]) < level:
+                level = len(heading[1])
                 under.append(heading[2].strip(" #"))
-            break
+            continue
         if not in_list:
             continue
         introduces = not is_list_item(first) and chunk.text.rstrip().endswith(":")
