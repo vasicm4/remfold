@@ -626,7 +626,10 @@ def test_doctor_checks_recall(
     monkeypatch.setenv("REMFOLD_EMBEDDING_MODEL", "voyage/voyage-9")
     get_settings.cache_clear()
     main(["doctor", "--no-models"])
-    assert "warn Claude Code recall: nothing is recalled" in capsys.readouterr().out
+    assert (
+        "warn Claude Code recall: no lines of memory files or messages are recalled"
+        in capsys.readouterr().out
+    )
     # Hooks from before there was recall.
     settings = json.loads(hooks_file(home).read_text())
     del settings["hooks"]["UserPromptSubmit"]

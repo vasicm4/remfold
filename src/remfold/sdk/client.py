@@ -34,7 +34,7 @@ from remfold.dream.review import Review, approve, discard, review
 from remfold.dream.runs import DreamRun
 from remfold.forget import ForgetReport, Redactor, forget
 from remfold.plugins import DEFAULT_INLINE_CHARS, MemoryPlugin, build_memory_prompt
-from remfold.recall import RecalledStep, known_cutoff, nearest, query_of
+from remfold.recall import Recalled, check_cutoffs, is_on, query_of, search
 from remfold.tools import MemoryTools
 
 log = logging.getLogger("remfold")
@@ -132,33 +132,37 @@ class Remfold:
         *,
         episodes: Collection[UUID] = (),
         shown: Collection[tuple[UUID, int]] = (),
+        told: str = "",
         cwd: str | None = None,
-    ) -> list[RecalledStep]:
-        """What earlier sessions said about `prompt`: only messages closer to it
-        than the cutoff, so often none. Leaves out `episodes` (the session that
-        asks) and the steps in `shown`. With `cwd`, messages from other projects
-        than that folder's only come if it has none. `remfold.recall.render`
-        makes it text for the agent. In a session, use `recall` of the plugin
-        or the adapter.
+    ) -> list[Recalled]:
+        """What memory files and earlier sessions say about `prompt`: a
+        `RecalledLine` for each entry of a file, then a `RecalledStep` for each
+        message. Only what is closer to it than the cutoff, so often nothing.
+        Leaves out `episodes` (the session that asks), the steps in `shown` and
+        the entries in the text `told`, such as the memory prompt. With `cwd`,
+        messages from other projects than that folder's only come if it has
+        none, and entries of their files never. `remfold.recall.render` makes it
+        text for the agent. In a session, use `recall` of the plugin or the
+        adapter.
         """
         s = self.settings
         query = query_of(prompt, redact=s.redact_secrets)
-        if query is None or s.recall_steps < 1:
+        if query is None or not is_on(s):
             return []
-        least = known_cutoff(s, self.embedder.model)
+        check_cutoffs(s, self.embedder.model)
         [vector] = await self.embedder.embed([query], kind="query")
         async with self.pool.connection() as conn:
-            return await nearest(
+            return await search(
                 conn,
+                s,
                 namespace,
                 query,
                 vector,
-                least,
-                s.recall_steps,
+                model=self.embedder.model,
                 episodes=episodes,
                 shown=shown,
+                told=told,
                 cwd=cwd,
-                other_projects=s.recall_other_projects,
             )
 
     def dreamer(self, chat: ChatModel | None = None) -> Dreamer:

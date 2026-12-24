@@ -154,14 +154,14 @@ def test_the_session_itself_is_not_recalled(env, codex) -> None:
 
 
 def test_a_compacted_codex_session_may_be_told_again(tmp_path: Path) -> None:
-    from remfold.recall import already_shown
+    from remfold.recall import already_shown, since_compaction
 
     label = "[session 11111111-2222-3333-4444-555555555555, step 0, user, 2026-01-01]"
     file = tmp_path / "rollout.jsonl"
     file.write_text(json.dumps({"payload": label}) + "\n")
-    assert len(already_shown(str(file))) == 1
+    assert len(already_shown(since_compaction(str(file)))) == 1
     file.write_text(file.read_text() + '{"timestamp":"x","type":"compacted","payload":{}}\n')
-    assert already_shown(str(file)) == set()
+    assert already_shown(since_compaction(str(file))) == set()
 
 
 # ---------------------------------------------------------------- the command and the SDK

@@ -110,6 +110,15 @@ class Settings(BaseSettings):
     the value measured for the embedding model; a model without one recalls
     nothing until this is set."""
 
+    recall_lines: int | None = Field(default=None, ge=0, le=12)
+    """Most lines of memory files added to a prompt they are relevant to, if the
+    session was not given them yet. 0 turns that off. None is 5, or 0 if
+    recall_steps is: that turned all of recall off before there were lines."""
+
+    recall_lines_min_similarity: float | None = Field(default=None, ge=-1, le=1)
+    """How similar to the prompt (cosine) such a line has to be. None uses the
+    value measured for the embedding model, or else that for messages."""
+
     recall_other_projects: bool = True
     """Recall what was said in other projects (git repositories) when the one the
     prompt is typed in has nothing on it. Off, only this project is searched."""
@@ -160,7 +169,16 @@ class Settings(BaseSettings):
     """Most characters of existing memory files shown to the dream model in
     full; files past it are listed by path and summary only."""
 
-    @field_validator("recall_min_similarity", mode="before")
+    @property
+    def most_lines(self) -> int:
+        """`recall_lines`, or what it is if it is not set."""
+        if self.recall_lines is None:
+            return 5 if self.recall_steps else 0
+        return self.recall_lines
+
+    @field_validator(
+        "recall_min_similarity", "recall_lines", "recall_lines_min_similarity", mode="before"
+    )
     @classmethod
     def _empty_means_default(cls, value: object) -> object:
         return None if isinstance(value, str) and not value.strip() else value

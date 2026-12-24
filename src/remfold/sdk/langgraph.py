@@ -89,7 +89,7 @@ class LangGraphSession:
         return self.start.system_prompt(base)
 
     async def recall(self, prompt: str) -> str:
-        """What earlier sessions said about `prompt`, or an empty text. Pass it
+        """What memory says about `prompt`, or an empty text. Pass it
         as a system message, which `log` skips."""
         return await self.plugin.recall(prompt)
 

@@ -1,6 +1,6 @@
 [project]
 name = "remfold"
-version = "0.1.11"
+version = "0.1.12"
 description = "Open-source agent memory: episodic logs, derived markdown memory and offline dreaming, inspired by the published MemCurrent design."
 readme = "README.md"
 license = "Apache-2.0"

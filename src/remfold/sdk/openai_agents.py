@@ -73,7 +73,7 @@ class OpenAIAgentsSession:
         return self.start.system_prompt(base)
 
     async def recall(self, prompt: str) -> str:
-        """What earlier sessions said about `prompt`, or an empty text. Put it
+        """What memory says about `prompt`, or an empty text. Put it
         before the agent's input, and give `log_turn` the prompt alone."""
         return await self.plugin.recall(prompt)
 

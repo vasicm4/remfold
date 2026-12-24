@@ -185,16 +185,19 @@ def step_label(episode_id: UUID, seq: int, role: str, when: str) -> str:
     return f"[session {episode_id}, step {seq}, {role}, {when}]"
 
 
+def file_label(path: str, line_start: int, line_end: int) -> str:
+    """Where a line of a memory file is."""
+    return f"[file {path}:{line_start}{f'-{line_end}' if line_end != line_start else ''}]"
+
+
 def format_hits(query: str, hits: list[ChunkHit | StepHit]) -> str:
     if not hits:
         return f"No memories match {query!r}."
     lines = [f"{len(hits)} match{'es' if len(hits) != 1 else ''} for {query!r}:"]
     for n, hit in enumerate(hits, start=1):
         if isinstance(hit, ChunkHit):
-            where = f"{hit.path}:{hit.line_start}" + (
-                f"-{hit.line_end}" if hit.line_end != hit.line_start else ""
-            )
-            lines.append(f"{n}. [file {where}] {one_line(hit.text)}")
+            label = file_label(hit.path, hit.line_start, hit.line_end)
+            lines.append(f"{n}. {label} {one_line(hit.text)}")
         else:
             when = hit.created_at.astimezone(UTC).date().isoformat()
             label = step_label(hit.episode_id, hit.seq, hit.role.value, when)

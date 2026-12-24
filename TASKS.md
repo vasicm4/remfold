@@ -557,6 +557,43 @@ Known and left for later:
     - "Kim is in Berlin and I'm in Vienna": of two such facts in one message, the user's is often left out, as before.
     - What was saved about the wrong person already stays there; `remfold edit` can fix it.
 
+- [x] **T49 Recall from memory files:** a prompt gets the lines of memory files that bear on it, not only past messages · ← T38, T45
+  - Done when a prompt about something that is only in a file too long for the session prompt is answered from it in the real Claude Code, with no tool call; an unrelated prompt gets nothing; and no line of another project's file is recalled
+  - Why: a session starts with the index and at most 2,000 characters of files. For the rest the agent had to decide to search. The benchmark's best setup (77.8%) didn't leave that to it: it had all files up to 12,000 characters, and past that the 15 closest lines, next to the past messages.
+  - Notes:
+    - `recall.py`: `nearest_lines`, and `search` for lines and messages together. The prompt's vector is there already, so there is no further model call. No migration, and nothing to embed again: a file's title or path before the line didn't help.
+    - A block of its own before the messages, labelled as in search (`[file projects/falcon.md:12]`). Its introduction says that rules in it are instructions; that of messages says they are not. Past 9,000 characters, messages are dropped first.
+    - A line comes with the section and the list items it stands under: `[file workflows/db.md:6] (under Production > Never do this:): ...`.
+    - Files of other projects are left out in the query, and never recalled.
+    - Nothing twice: a line counts as shown if its text is in the transcript since the last compaction, wherever it came from. By text, since lines move, and one that has changed is new. Claude Code's transcript has what hooks add, escaped once. If the memory index is not in it (another format, or not written yet), the files that the session prompt has in full are left out.
+    - `REMFOLD_RECALL_LINES` (default 5) and `REMFOLD_RECALL_LINES_MIN_SIMILARITY`. With `REMFOLD_RECALL_STEPS=0`, lines are off too unless set: that turned all of recall off before.
+    - `Remfold.recall` returns `RecalledLine`s before the `RecalledStep`s. Callers that read `episode_id` have to look at the type.
+    - Fixed on the way: in the SDK, recall didn't know the session's `cwd`, so it ignored projects.
+  - Measured on 60 made-up lines in three projects, without those of `preferences/`, which a session mostly has from the start. The cutoffs were chosen on 17 prompts that need a line and 15 that need nothing; this is from 20 and 15 written afterwards:
+
+    | Model | Right one found: messages (as before) | With lines | Unrelated prompts that get something: messages | Lines |
+    |---|---|---|---|---|
+    | nomic-embed-text | 8 of 20 | 12 of 20 | 2 of 15 | 0 of 15 |
+    | mistral-embed | 12 of 20 | 17 of 20 | 4 of 15 | 1 of 15 |
+
+    - The plan asked for at most 1 in 15 for both together. Messages alone are past that here, as the made-up sessions hold many short general ones. Lines add 0 and 1, so they went in.
+    - 10,000 lines and a transcript of 20 MB: 0.04 s.
+  - Checked with the real Claude Code 2.1.358 and nomic-embed-text: answered from line 64 of a long file in one turn, without a tool; not repeated in the next prompt; the like line of another repository stayed out; nothing for an unrelated prompt.
+  - Bug hunts before the merge found six bugs, each reproduced first and now guarded in `tests/test_recall_lines.py`:
+    - "Reset the staging database" was recalled without the "Never do this:" above it, and "indent with tabs" without its "## Go".
+    - A correction that is part of the old line ("port is 80" after "port is 8080") counted as told, so the session went on with the old one.
+    - A long line that the agent had found by its own search was recalled again.
+    - Twelve long lines with long paths went over the limit.
+    - In the SDK, a `cwd` that is no text stopped recall.
+    - `REMFOLD_RECALL_STEPS=0`, which turned all of recall off, would have left lines on.
+  - Known limits:
+    - Small, and made up by the author. A large memory has more near misses.
+    - Rules that hold for all work are found worst ("write a script" and the /tmp rule: 0.578 with nomic). They belong in `preferences/`, which goes into the session prompt first.
+    - Not run in Codex, which was not installed.
+    - A line and the message it was taken from may both be recalled.
+    - What `search_memory` finds in a file is still shown without what it stands under. The agent can fetch the file.
+    - `remfold calibrate` measures messages only. For a model with no cutoff of its own for lines, that of messages is used.
+
 **Stretch (after v0.1):** task-based benchmark (20–30 tasks), web inspector, TypeScript client, shared org memory.
 
 ## Gaps found in the original plan

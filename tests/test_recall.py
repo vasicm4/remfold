@@ -20,7 +20,7 @@ from remfold.core.episodes import NewStep
 from remfold.core.fakes import FakeEmbedder
 from remfold.core.llm import LLMError
 from remfold.core.query_embed import embed_query
-from remfold.recall import already_shown, cutoff, query_of
+from remfold.recall import already_shown, cutoff, query_of, since_compaction
 from remfold.sdk.client import Remfold
 from tests.conftest import TEST_EMBEDDING_DIM as DIM
 
@@ -149,7 +149,7 @@ def test_the_agents_own_searches_count_as_shown(env, tmp_path) -> None:
 
     transcript = tmp_path / "t.jsonl"
     transcript.write_text(json.dumps({"content": asyncio.run(search())}))
-    assert already_shown(str(transcript)) == {(episode, 0)}
+    assert already_shown(since_compaction(str(transcript))) == {(episode, 0)}
 
 
 def test_recalled_text_can_not_end_its_block(env, monkeypatch, capsys) -> None:
@@ -351,5 +351,6 @@ def test_labels_that_are_not_ids_are_ignored(tmp_path: Path) -> None:
     file = tmp_path / "t"
     file.write_bytes(b"session " + b"-" * 36 + b", step 1, \xff session %s, step 2,"
                      % str(good).encode())  # fmt: skip
-    assert already_shown(str(file)) == {(good, 2)}
-    assert already_shown(None) == already_shown(str(tmp_path / "none")) == set()
+    assert already_shown(since_compaction(str(file))) == {(good, 2)}
+    assert since_compaction(None) == since_compaction(str(tmp_path / "none")) == b""
+    assert already_shown(b"") == set()

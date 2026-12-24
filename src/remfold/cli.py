@@ -71,7 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     hook.set_defaults(func=_cmd_hook)
 
-    recall = sub.add_parser("recall", help="print what earlier sessions said about a prompt")
+    recall = sub.add_parser("recall", help="print what memory says about a prompt")
     recall.add_argument("prompt", nargs="?", help="read from stdin if left out")
     _ns_arg(recall)
     recall.set_defaults(func=_cmd_recall)

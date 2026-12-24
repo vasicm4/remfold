@@ -130,7 +130,7 @@ class ClaudeAgentSession:
         )
 
     async def recall(self, prompt: str) -> str:
-        """What earlier sessions said about `prompt`, or an empty text. Put it
+        """What memory says about `prompt`, or an empty text. Put it
         before the prompt in `query()`, and give `log_prompt` the prompt alone."""
         return await self.plugin.recall(prompt)
 
